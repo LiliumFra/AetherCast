@@ -353,18 +353,29 @@ pub fn mic_choices(
     default: Option<&DeviceInfo>,
     current: &Option<String>,
 ) -> Vec<(String, Option<String>)> {
+    audio_device_choices(mics, default, current, || {
+        let name = current
+            .as_deref()
+            .and_then(devices::name_from_unique_id)
+            .unwrap_or_else(|| tr("Micrófono", "Microphone").into());
+        trf!("{name} (no conectado)", "{name} (not connected)")
+    })
+}
+
+fn audio_device_choices(
+    connected: &[DeviceInfo],
+    default: Option<&DeviceInfo>,
+    current: &Option<String>,
+    disconnected: impl FnOnce() -> String,
+) -> Vec<(String, Option<String>)> {
     let default = match default {
         Some(d) => trf!("Predeterminado del sistema ({})", "System default ({})", d.name),
         None => tr("Predeterminado del sistema", "System default").into(),
     };
     let mut out = vec![(default, None)];
-    out.extend(mics.iter().map(|d| (d.name.clone(), Some(d.id.clone()))));
+    out.extend(connected.iter().map(|d| (d.name.clone(), Some(d.id.clone()))));
     if !out.iter().any(|(_, id)| id == current) {
-        let name = current
-            .as_deref()
-            .and_then(devices::name_from_unique_id)
-            .unwrap_or_else(|| tr("Micrófono", "Microphone").into());
-        out.push((trf!("{name} (no conectado)", "{name} (not connected)"), current.clone()));
+        out.push((disconnected(), current.clone()));
     }
     out
 }
@@ -973,6 +984,9 @@ impl SettingsView {
         let audio = main.read(cx).config.audio.clone();
         let m = main.read(cx);
         let mics = mic_choices(&m.mics, m.default_mic.as_ref(), &audio.mic_device);
+        let outputs = audio_device_choices(&m.playback.connected, m.playback.default.as_ref(), &audio.monitor_output_device, || {
+            tr("Salida guardada (no conectada)", "Saved output (not connected)").into()
+        });
         let cx: &App = cx;
         v_flex()
             .child(field(
@@ -1007,6 +1021,20 @@ impl SettingsView {
                         m.audio_changed(cx);
                     }),
                 ),
+                cx,
+            ))
+            .child(field(
+                tr("Salida de monitorización", "Monitoring output"),
+                Some(tr(
+                    "Altavoces o auriculares para la futura monitorización de audio.",
+                    "Speakers or headphones for future audio monitoring.",
+                )),
+                div().debug_selector(|| "monitor-output-device".into()).child(choice(
+                    "monitor-output-device", main, outputs, audio.monitor_output_device.clone(), false, |m, v, cx| {
+                        m.config.audio.monitor_output_device = v;
+                        m.settings_changed(cx);
+                    },
+                )),
                 cx,
             ))
             .child(field(

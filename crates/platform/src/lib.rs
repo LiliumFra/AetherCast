@@ -10,6 +10,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod audio_devices;
+
 #[cfg(target_os = "macos")]
 pub mod aac;
 #[cfg(target_os = "macos")]

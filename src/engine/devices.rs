@@ -314,11 +314,7 @@ pub struct WindowInfo {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-}
+pub use platform::audio_devices::DeviceInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareableContent {

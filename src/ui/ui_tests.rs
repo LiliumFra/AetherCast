@@ -367,6 +367,40 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn monitoring_output_is_saved_independently_of_the_microphone(cx: &mut TestAppContext) {
+    use ::platform::audio_devices::DeviceInfo;
+
+    let (handle, main) = open(cx);
+    let mic = Some("test-microphone".to_string());
+    let output = "test-headphones".to_string();
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            m.config.audio.mic_device = mic.clone();
+            m.playback.connected = vec![DeviceInfo { id: output.clone(), name: "Test headphones".into() }];
+            settings::open_tab(m, 3, window, cx);
+        });
+        frame(window, cx);
+    }).unwrap();
+
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let selector = cx.debug_bounds("monitor-output-device").unwrap();
+    cx.simulate_click(gpui_kit::point(selector.left() + gpui_kit::px(10.), selector.center().y), gpui_kit::Modifiers::none());
+    cx.update(|window, cx| frame(window, cx));
+    cx.simulate_keystrokes("down down enter");
+
+    main.update(&mut cx, |m, _| {
+        assert_eq!(m.config.audio.monitor_output_device.as_deref(), Some(output.as_str()));
+        assert_eq!(m.config.audio.mic_device, mic);
+        assert!(!m.config.audio.mic_enabled);
+        assert!(!m.config.audio.system_enabled);
+        m.save_now();
+        assert_eq!(Config::load().audio, m.config.audio);
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
 fn source_editing_flow(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     // Añadir texto abre el editor de propiedades.

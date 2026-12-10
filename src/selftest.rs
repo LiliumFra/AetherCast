@@ -97,6 +97,7 @@ pub fn run(args: &[String]) -> i32 {
         println!("contenido: {:#?}", devices::list_shareable());
         println!("cámaras: {:?}", devices::list_cameras());
         println!("micrófonos: {:?}", devices::list_microphones());
+        println!("salidas de audio: {:?}", platform::audio_devices::playback_devices());
         return 0;
     }
     if args.iter().any(|a| a == "--display") {

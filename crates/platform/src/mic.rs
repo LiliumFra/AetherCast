@@ -8,15 +8,12 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, Host, HostId, Sample, SampleFormat, SizedSample, Stream, SupportedStreamConfig};
+use crate::audio_devices::device_info;
+pub use crate::audio_devices::DeviceInfo as InputDeviceInfo;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-pub struct InputDeviceInfo {
-    pub id: String,
-    pub name: String,
-}
 
 pub enum CaptureSource<'a> {
     Microphone(Option<&'a str>),
@@ -30,7 +27,7 @@ struct PulseHost {
 
 static PULSE_HOST: Mutex<PulseHost> = Mutex::new(PulseHost { host: None, retry_at: None });
 
-fn query_host<T>(query: impl Fn(&Host) -> Result<T, cpal::Error>) -> Result<T, cpal::Error> {
+pub(crate) fn query_host<T>(query: impl Fn(&Host) -> Result<T, cpal::Error>) -> Result<T, cpal::Error> {
     // Comparte la conexión entre sondeos de dispositivos y nuevas capturas.
     let mut pulse = PULSE_HOST.lock().unwrap();
     if pulse.host.is_none() && pulse.retry_at.is_none_or(|at| Instant::now() >= at) {
@@ -51,27 +48,12 @@ fn query_host<T>(query: impl Fn(&Host) -> Result<T, cpal::Error>) -> Result<T, c
     query(&cpal::host_from_id(HostId::Alsa)?)
 }
 
-fn device_info(device: Device) -> Option<InputDeviceInfo> {
-    let id = device.id().ok()?.to_string();
-    let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|_| id.clone());
-    Some(InputDeviceInfo { id, name })
-}
-
 pub fn input_devices() -> Vec<InputDeviceInfo> {
     query_host(|host| Ok(host.input_devices()?.filter(is_microphone).filter_map(device_info).collect())).unwrap_or_default()
 }
 
 pub fn default_input_device() -> Option<InputDeviceInfo> {
     query_host(default_microphone).ok().flatten().and_then(device_info)
-}
-
-pub fn default_output_name() -> Option<String> {
-    query_host(|host| {
-        if host.id() != HostId::PulseAudio {
-            return Ok(None);
-        }
-        Ok(host.default_output_device().and_then(device_info).map(|device| device.name))
-    }).ok().flatten()
 }
 
 fn is_monitor(id: &cpal::DeviceId) -> bool {

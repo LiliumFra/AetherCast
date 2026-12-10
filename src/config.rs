@@ -544,6 +544,8 @@ pub struct AudioSettings {
     pub mic_enabled: bool,
     /// uniqueID del dispositivo; None = micrófono por defecto del sistema.
     pub mic_device: Option<String>,
+    /// Dispositivo de reproducción para monitorización; None sigue la salida predeterminada.
+    pub monitor_output_device: Option<String>,
     pub mic_volume: f32,
     pub mic_muted: bool,
     /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
@@ -559,6 +561,7 @@ impl Default for AudioSettings {
         Self {
             mic_enabled: true,
             mic_device: None,
+            monitor_output_device: None,
             mic_volume: 1.0,
             mic_muted: false,
             voice_processing: true,

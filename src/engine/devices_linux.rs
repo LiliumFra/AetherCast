@@ -31,11 +31,7 @@ pub struct WindowInfo {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-}
+pub use platform::audio_devices::DeviceInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareableContent {
@@ -124,11 +120,11 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
 }
 
 pub fn list_microphones() -> Vec<DeviceInfo> {
-    platform::mic::input_devices().into_iter().map(|device| DeviceInfo { id: device.id, name: device.name }).collect()
+    platform::mic::input_devices()
 }
 
 pub fn default_microphone() -> Option<DeviceInfo> {
-    platform::mic::default_input_device().map(|device| DeviceInfo { id: device.id, name: device.name })
+    platform::mic::default_input_device()
 }
 
 /// En Linux no existe el uniqueID USB de CoreAudio. Se conserva la heurística

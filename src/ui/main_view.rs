@@ -26,6 +26,7 @@ use crate::config::{
 };
 use crate::engine::compositor;
 use crate::engine::devices::{self, DeviceInfo, ShareableContent};
+use ::platform::audio_devices::{PlaybackDevices, playback_devices};
 use crate::engine::enhanced::EnhancedState;
 use crate::engine::{DestState, DestStats, Engine, FrameHealth, Stats};
 use crate::i18n::tr;
@@ -136,8 +137,7 @@ struct Drag {
 struct AudioDeviceProbe {
     mics: Vec<DeviceInfo>,
     default_mic: Option<DeviceInfo>,
-    #[cfg(target_os = "linux")]
-    system_output: Option<String>,
+    playback: PlaybackDevices,
 }
 
 impl AudioDeviceProbe {
@@ -145,8 +145,7 @@ impl AudioDeviceProbe {
         Self {
             mics: devices::list_microphones(),
             default_mic: devices::default_microphone(),
-            #[cfg(target_os = "linux")]
-            system_output: ::platform::mic::default_output_name(),
+            playback: playback_devices(),
         }
     }
 }
@@ -160,8 +159,7 @@ pub struct MainView {
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
-    #[cfg(target_os = "linux")]
-    system_output: Option<String>,
+    pub(super) playback: PlaybackDevices,
     drag: Option<Drag>,
     dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
@@ -298,8 +296,7 @@ impl MainView {
             stats: Stats::default(),
             mics: audio_devices.mics,
             default_mic: audio_devices.default_mic,
-            #[cfg(target_os = "linux")]
-            system_output: audio_devices.system_output,
+            playback: audio_devices.playback,
             drag: None,
             dirty: false,
             saving: Default::default(),
@@ -344,13 +341,10 @@ impl MainView {
         // ventana. Lo leído llega en el siguiente tick.
         let probed = self.device_probe.lock().take();
         let audio_devices_changed = probed.is_some_and(|probe| {
-            let changed = probe.mics != self.mics || probe.default_mic != self.default_mic;
+            let changed = probe.mics != self.mics || probe.default_mic != self.default_mic || probe.playback != self.playback;
             self.mics = probe.mics;
             self.default_mic = probe.default_mic;
-            #[cfg(target_os = "linux")]
-            let changed = changed || self.system_output != probe.system_output;
-            #[cfg(target_os = "linux")]
-            { self.system_output = probe.system_output; }
+            self.playback = probe.playback;
             changed
         });
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -3611,9 +3605,9 @@ impl Dock {
         let meters = self.meters.read(cx);
         let [mic_signal, system_signal] = meters.input_signals();
         #[cfg(target_os = "linux")]
-        let output = m.system_output.as_ref().map_or_else(
+        let output = m.playback.default.as_ref().filter(|device| device.id.starts_with("pulseaudio:")).map_or_else(
             || tr("Salida predeterminada", "Default output").into(),
-            |name| trf!("Salida predeterminada ({name})", "Default output ({name})"),
+            |device| trf!("Salida predeterminada ({})", "Default output ({})", device.name),
         );
         #[cfg(target_os = "macos")]
         let output = tr("Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)");
