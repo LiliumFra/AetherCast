@@ -147,7 +147,10 @@ impl HardwareEncoder{
         let sample=unsafe{
             if surface.texture.GetDevice()?!=device.clone(){return Err(Error::from_hresult(E_INVALIDARG))}
             let buffer=MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID,&surface.texture,0,false)?;
-            buffer.SetCurrentLength(self.settings.frame_bytes()?)?;
+            let two_d:IMF2DBuffer=buffer.cast()?;
+            let length=two_d.GetContiguousLength()?;
+            if length!=self.settings.frame_bytes()?{return Err(Error::from_hresult(E_INVALIDARG))}
+            buffer.SetCurrentLength(length)?;
             let sample=MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             let start=self.settings.boundary(self.index)?;
