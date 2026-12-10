@@ -16,3 +16,6 @@ pub mod rtmp;
 
 #[path = "../../../src/timing.rs"]
 pub mod timing;
+
+#[path = "../../../src/pixel_conversion.rs"]
+pub mod pixel_conversion;
