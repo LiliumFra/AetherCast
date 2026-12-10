@@ -2,7 +2,7 @@
 //! Synthetic GPU-to-H264-to-RTMP diagnostic. Explicit localhost only.
 #[cfg(windows)]
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    use aethercast_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},gpu_video::{GpuCompositor,GpuLayer},recording::{VideoSettings,AudioSettings},stream::VideoPublisher};
+    use midulive_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},gpu_video::{GpuCompositor,GpuLayer},recording::{VideoSettings,AudioSettings},stream::VideoPublisher};
     use std::time::{Duration,Instant};
     let devices=adapters()?;
     let codecs=hardware_encoders(Codec::H264)?;
@@ -29,7 +29,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let background=compositor.upload_bgra(320,240,&background)?;
     let marker=compositor.upload_bgra(320,240,&marker)?;
     let first=compositor.convert_nv12(&background)?;
-    let mut publisher=VideoPublisher::connect_hardware(&format!("rtmp://127.0.0.1:{port}/live"),"aethercast-hardware",video,clsid,Some(&first),Some(audio))?;
+    let mut publisher=VideoPublisher::connect_hardware(&format!("rtmp://127.0.0.1:{port}/live"),"midulive-hardware",video,clsid,Some(&first),Some(audio))?;
     let mut pcm=Vec::with_capacity(6400);
     let start=Instant::now();
     for i in 0..u64::from(seconds)*30{
