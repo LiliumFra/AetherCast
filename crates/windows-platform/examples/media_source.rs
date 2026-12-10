@@ -2,7 +2,7 @@
 //! Explicit camera or file decode diagnostics; no images saved or transmitted.
 #[cfg(windows)]
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    use aethercast_windows_platform::video_source::{cameras,VideoSource,ReadFrame};
+    use midulive_windows_platform::video_source::{cameras,VideoSource,ReadFrame};
     use std::path::Path;
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if args.is_empty(){
