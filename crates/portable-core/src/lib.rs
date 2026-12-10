@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Based on Midulive by midudev (https://github.com/midudev/midulive).
+// See the repository LICENSE and NOTICE.md.
+
+// Compile the production modules directly, not copies or mocked protocols.
+// Keep the existing application module layout until the platform audit is complete.
+#![forbid(unsafe_code)]
+
+#[path = "../../../src/i18n.rs"]
+pub mod i18n;
+#[path = "../../../src/engine/flv.rs"]
+pub mod flv;
+#[path = "../../../src/engine/rtmp.rs"]
+pub mod rtmp;
