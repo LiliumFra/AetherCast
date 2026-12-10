@@ -28,13 +28,16 @@ pub struct WindowCapture{
 impl WindowCapture{
     /// The selected window must still match its HWND and process. Windows
     /// enforces protected-content policy and the default capture indicator.
-    pub fn open(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{
+    pub fn open(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,false)}
+    /// Require a video-capable D3D11 device for native NV12 conversion.
+    pub fn open_video(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,true)}
+    fn open_inner(selected:&WindowInfo,adapter_luid:u64,video:bool)->Result<Self>{
         let apartment=Apartment::enter()?;
         if !GraphicsCaptureSession::IsSupported()? ||
             !windows()?.iter().any(|w|w.handle==selected.handle&&w.process_id==selected.process_id&&w.title==selected.title){
             return Err(Error::from_hresult(E_INVALIDARG))
         }
-        let graphics=GraphicsDevice::open(adapter_luid)?;
+        let graphics=if video{GraphicsDevice::open_video(adapter_luid)?}else{GraphicsDevice::open(adapter_luid)?};
         let interop=factory::<GraphicsCaptureItem,IGraphicsCaptureItemInterop>()?;
         // SAFETY: HWND was just revalidated; Windows returns an owned item.
         let item:GraphicsCaptureItem=unsafe{interop.CreateForWindow(HWND(selected.handle as *mut _))?};
