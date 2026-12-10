@@ -57,7 +57,7 @@ impl HardwareEncoder{
             attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK,1)?;
             let manager=if let Some(device)=device.as_ref(){
                 if attrs.GetUINT32(&MF_SA_D3D11_AWARE)?==0{return Err(Error::from_hresult(E_FAIL))}
-                let mt:ID3D11Multithread=device.cast()?;
+                let mt:ID3D11Multithread=device.GetImmediateContext()?.cast()?;
                 mt.SetMultithreadProtected(true);
                 let mut token=0;
                 let mut manager=None;
