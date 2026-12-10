@@ -2,7 +2,7 @@
 
 Based on Midulive by midudev (https://github.com/midudev/midulive). GPL-3.0-only; see LICENSE, NOTICE.md and TRADEMARKS.md.
 
-Status: development branch, not a working Windows application. The original macOS release workflow is unchanged.
+Status: development branch, not a working Windows application. The original macOS release workflow is retained but cannot publish from this fork.
 
 ## Inspected baseline
 
@@ -20,6 +20,14 @@ cargo test --locked -p aethercast-portable-core
 cargo test --locked -p midulive
 ```
 
+## Phase 1: shared frame timing
+
+The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. CI must confirm them before merging.
+
+## CI findings
+
+The initial Linux build reached Rust compilation with `--locked`, then failed because `trf!` was outside macro scope in the new crate. The crate now imports its localization module with `#[macro_use]`, matching the original application. The fix and timing changes are awaiting CI verification. See [initial failed job](https://github.com/LiliumFra/AetherCast/actions/runs/48460359557/job/148858869284).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
@@ -30,7 +38,7 @@ cargo test --locked -p midulive
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
-- Replace name/icon/bundle identifiers and preserve required attribution before distribution. Disable original-branded release publication before any new release.
+- Replace name/icon/bundle identifiers and preserve required attribution before distribution. Original-branded release publication is now gated to upstream; a separate verified AetherCast release pipeline remains required.
 - Test actual Windows 10/11 x64 physical hardware; CI Windows Server test success does not certify capture, GPU encoding, Windows client compatibility or streaming.
 - Package only after end-to-end validation; do not label incomplete builds as releases.
 
