@@ -52,3 +52,25 @@ Esta propuesta puede dividirse por subsistema para revisión. No se pide fusiona
 - [Media Foundation](https://learn.microsoft.com/en-us/windows/win32/medfound/microsoft-media-foundation-sdk)
 - [Asynchronous MFTs](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts)
 - [WASAPI](https://learn.microsoft.com/en-us/windows/win32/coreaudio/wasapi)
+
+## Revisión de los ports comunitarios y reproducción temporizada (2026-12-10)
+
+Se inspeccionó el código de [jonathanmanchego/midulive, windows-port](https://github.com/jonathanmanchego/midulive/tree/windows-port), revisión [c2d4ad9](https://github.com/jonathanmanchego/midulive/commit/c2d4ad9bbf133b62d1d7cf4514d1055cde09fbef), incluyendo Cargo.toml, main, engine/mod, platform/lib, WGC y la documentación. Su autor informa pruebas en Windows 11; no se reprodujeron aquí. El otro [port fase 0](https://github.com/rodrigobustamante/midulive/tree/chore/windows-phase-0) fue identificado por la discusión del issue; no se ha auditado su código completo.
+
+| Aspecto | Este backend | Port windows-port |
+| --- | --- | --- |
+| Integración | Crates y diagnósticos independientes | Alternativas cfg del motor y API de plataforma compartida |
+| Composición | Video processor experimental | Capa gráfica compartida con compositor y preview |
+| UI | Pendiente | GPUI y adaptaciones Windows presentes |
+| Fuentes | Monitor, ventana, cámara y archivo sin editor | WebView2, DirectWrite, segmentación, cámara y archivo integrados según código/documentación |
+| Validación | Pruebas históricas parciales; revisión actual no compilada | Pruebas Windows reportadas por autor; regresión macOS pendiente de confirmación |
+
+No se ha importado el port ajeno ni se atribuyen sus funcionalidades a este trabajo. La integración futura debe preservar procedencia, licencia GPL-3.0 y avisos, y evitar activar sus workflows o distribuir binarios con la marca original.
+
+Cambios propios: `playback_clock.rs` proyecta PTS de origen en una rejilla constante de salida usando aritmética entera de 128 bits. `stream_file.rs` usa el lector nativo, selecciona el fotograma disponible más reciente por tick, repite fotogramas entre PTS, y transmite vídeo sin audio a localhost únicamente. Requiere dimensiones constantes y metadatos explícitos de matriz BT.709 y rango limitado; no garantiza gestión completa de HDR ni conversión de color. El comando admite un archivo local y una duración máxima de 1–60 segundos. No implementa seek, bucle o audio de archivo. El reloj tiene una prueba para PTS negativos, límites fraccionales, regresión temporal y sesiones largas.
+
+```powershell
+cargo run --locked -p midulive-windows-platform --example stream_file -- input.mp4 10 1935
+```
+
+También se corrigieron los campos de color ausentes en VideoFormat, se excluyó el proceso propio del listado de ventanas y se limitó la copia WGC a ContentSize para no copiar píxeles indefinidos del pool. Referencia: [Microsoft WGC](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture), [windows-rs 0.62.2 CopySubresourceRegion](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/struct.ID3D11DeviceContext.html). Los cambios están pendientes de compilación y pruebas; Actions sigue manual.
