@@ -2,7 +2,7 @@
 
 Based on Midulive by midudev (https://github.com/midudev/midulive). GPL-3.0-only; see LICENSE, NOTICE.md and TRADEMARKS.md.
 
-Status: development branch, not a working Windows application. The original macOS release workflow is retained but cannot publish from this fork.
+Status: experimental foundation integrated into `main` on 2026-12-10 via [PR #1](https://github.com/LiliumFra/AetherCast/pull/1), not a working Windows application. Integration was requested by the repository owner before the full Windows graphics and macOS regression checks completed. The original macOS release workflow is retained but cannot publish from this fork.
 
 ## Inspected baseline
 
@@ -22,7 +22,7 @@ cargo test --locked -p midulive
 
 ## Phase 1: shared frame timing
 
-The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. CI must confirm them before merging.
+The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. Linux CI passed; Windows and macOS validation of the timing changes remains pending.
 
 ## CI findings
 
@@ -45,9 +45,15 @@ The Windows CI job runs both commands. Compilation and physical GPU verification
 
 `crates/windows-platform/src/graphics.rs` adds a safe resource boundary around owned COM device and texture interfaces. A specific adapter is selected by its current LUID, with an explicit WARP software path for headless diagnostics. The device requires D3D feature level 11.0 or 11.1. BGRA textures are single-sample, GPU-default usage, render-target and shader-resource capable, with no CPU access flags or cross-device sharing. Allocation rejects zero and oversized dimensions, and native errors propagate. The immediate context is intentionally not exposed until its synchronization contract is designed.
 
-The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. Compilation and execution of this new test remain pending.
+The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. Compilation and execution of this new test remain pending. The integration review replaced the DXGI adapter reference conversion with explicit deref coercion, matching the binding inheritance.
 
 CI now runs development checks on pull requests and main pushes, rather than duplicate push and PR workflows that cancel one another. See the [D3D11CreateDevice binding](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html), [CreateTexture2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d) and [resource usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage).
+
+## Integration verification
+
+- Merge commit: `c857e02494c57100e9a708103a5c4229edc90ba2`.
+- First post-merge [CI run](https://github.com/LiliumFra/AetherCast/actions/runs/48461824575) was queued when inspected. Subsequent documentation commits can supersede that run; consult [Actions](https://github.com/LiliumFra/AetherCast/actions) for the current main revision.
+- No Windows desktop executable, release or GPU performance claim is certified.
 
 ## Backend backlog (not implemented)
 
