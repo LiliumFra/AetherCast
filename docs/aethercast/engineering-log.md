@@ -63,3 +63,10 @@ cross-check installed the Rust target but stopped in aws-lc-sys because the
 MinGW C compiler is missing. No Windows UI, hardware, or macOS runtime
 was tested. Next: obtain a verified user-space cross-toolchain or Windows
 runner; exercise the portal on a real Wayland desktop with explicit consent.
+
+### Linux: preflight validation for ScreenCast selection
+
+- Added a safe Rust validator for one-shot `SelectSources` options. It rejects zero, unknown or unavailable source flags and cursor modes that cannot be verified. Version 1 uses the hidden default without sending a v2-only key. It never opens or restores a session or claims permission.
+- Reference: [XDG ScreenCast interface](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#selectsources), including the advertised cursor flags and interface-version requirements.
+- Upstream main and the two tracked Windows ports are unchanged from the preceding check. This increment imports no upstream code.
+- Linux validation covers the validator and portable core only. Live Wayland capture, Windows and macOS are not validated by this change. Next: wire live desktop property discovery and request/response handling into a consent-gated backend.
