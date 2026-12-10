@@ -1360,13 +1360,20 @@ impl Engine {
 
     pub fn stop_record(&self) -> Option<PathBuf> {
         let mut path = None;
-        let hubs: Vec<Arc<Hub>> = {
+        let hubs: Vec<(Arc<Hub>, VideoEncoderHandle)> = {
             let guard = self.inner.session.lock();
             guard.as_ref().map(|s| {
-                s.recording.iter().chain(s.pipelines[0].iter()).map(|p| p.hub.clone()).collect()
+                s.recording.iter().chain(s.pipelines[0].iter())
+                    .map(|p| (p.hub.clone(), p.encoder.clone()))
+                    .collect()
             }).unwrap_or_default()
         };
-        for hub in hubs {
+        for (hub, encoder) in hubs {
+            if hub.recorder.read().is_some() {
+                // Vulkan Video solapa varias codificaciones: vaciarlas antes de
+                // cerrar el grabador o los últimos frames no llegarían al archivo.
+                encoder.flush();
+            }
             if let Some(r) = hub.recorder.write().take() {
                 // Al cerrarse el canal, el grabador drena la cola y finaliza el archivo.
                 path = Some(r.path);

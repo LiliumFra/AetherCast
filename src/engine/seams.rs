@@ -88,6 +88,8 @@ pub trait VideoEncoderSeam: Send + Sync + 'static {
     ) -> bool;
     fn frames_encoded(&self) -> u64;
     fn frames_failed(&self) -> u64;
+    /// Espera a paquetes retrasados del backend antes de cerrar la salida.
+    fn flush(&self) {}
 }
 
 impl VideoEncoderSeam for super::video_encoder::VideoEncoder {
@@ -128,6 +130,11 @@ impl VideoEncoderSeam for super::video_encoder::VideoEncoder {
 
     fn frames_failed(&self) -> u64 {
         super::video_encoder::VideoEncoder::frames_failed(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flush(&self) {
+        super::video_encoder::VideoEncoder::flush(self);
     }
 }
 

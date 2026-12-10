@@ -107,6 +107,25 @@ impl KeyframeClock {
     }
 }
 
+struct EncodedOutput {
+    encoded: platform::h264::EncodedFrame,
+    pts_ms: u64,
+}
+
+fn one_output(encoded: platform::h264::EncodedFrame, pts_ms: u64) -> Vec<EncodedOutput> {
+    vec![EncodedOutput { encoded, pts_ms }]
+}
+
+fn vulkan_outputs(frames: Vec<platform::vulkan_video::VulkanEncodedFrame>) -> Vec<EncodedOutput> {
+    frames
+        .into_iter()
+        .map(|frame| EncodedOutput {
+            encoded: frame.frame,
+            pts_ms: frame.pts_ms,
+        })
+        .collect()
+}
+
 enum LinuxEncoderBackend {
     VulkanVideo(platform::vulkan_video::VulkanVideoEncoder),
     Nvenc(platform::nvenc::NvencH264Encoder),
@@ -118,11 +137,18 @@ impl LinuxEncoderBackend {
         &mut self,
         frame: &PixelBuffer,
         keyframe: bool,
-    ) -> Result<platform::h264::EncodedFrame, String> {
+        pts_ms: u64,
+    ) -> Result<Vec<EncodedOutput>, String> {
         match self {
-            Self::VulkanVideo(encoder) => encoder.encode_nv12(frame, keyframe),
-            Self::Nvenc(encoder) => encoder.encode_nv12(frame, keyframe),
-            Self::OpenH264(encoder) => encoder.encode_nv12(frame, keyframe),
+            Self::VulkanVideo(encoder) => encoder
+                .encode_nv12(frame, keyframe, pts_ms)
+                .map(vulkan_outputs),
+            Self::Nvenc(encoder) => encoder
+                .encode_nv12(frame, keyframe)
+                .map(|encoded| one_output(encoded, pts_ms)),
+            Self::OpenH264(encoder) => encoder
+                .encode_nv12(frame, keyframe)
+                .map(|encoded| one_output(encoded, pts_ms)),
         }
     }
 
@@ -340,15 +366,23 @@ impl VideoEncoder {
             self.failed.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let encoded = self.encoder.lock().encode_nv12(frame, keyframe);
-        let encoded = match encoded {
-            Ok(encoded) => encoded,
+        let outputs = self.encoder.lock().encode_nv12(frame, keyframe, pts_ms);
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
             Err(error) => {
                 log::warn!("vídeo Linux: {error}");
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
         };
+        let mut ok = true;
+        for output in outputs {
+            ok &= self.emit_encoded(output.encoded, output.pts_ms);
+        }
+        ok
+    }
+
+    fn emit_encoded(&self, encoded: platform::h264::EncodedFrame, pts_ms: u64) -> bool {
         if encoded.avcc.is_empty() {
             // Frame omitido por control de bitrate: no es un fallo del pipeline.
             return true;
@@ -378,11 +412,38 @@ impl VideoEncoder {
         true
     }
 
+    /// Drena la cola de Vulkan Video antes de soltar la sesión. Sin este flush
+    /// los últimos frames quedarían dentro del codificador al cerrar grabación.
+    pub fn flush(&self) {
+        let outputs = {
+            let mut backend = self.encoder.lock();
+            match &mut *backend {
+                LinuxEncoderBackend::VulkanVideo(encoder) => match encoder.flush() {
+                    Ok(frames) => vulkan_outputs(frames),
+                    Err(error) => {
+                        log::warn!("vídeo Linux: no se pudo vaciar Vulkan Video: {error}");
+                        Vec::new()
+                    }
+                },
+                _ => Vec::new(),
+            }
+        };
+        for output in outputs {
+            self.emit_encoded(output.encoded, output.pts_ms);
+        }
+    }
+
     pub fn frames_encoded(&self) -> u64 {
         self.encoded.load(Ordering::Relaxed)
     }
 
     pub fn frames_failed(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        self.flush();
     }
 }

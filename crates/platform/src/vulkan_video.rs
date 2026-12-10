@@ -15,6 +15,7 @@ use gpu_video::{
         RateControl, VideoParameters, WgpuConverterParameters,
     },
 };
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -65,6 +66,14 @@ impl InnerEncoder {
     }
 }
 
+/// Paquete codificado asociado al PTS de entrada que lo produjo. Vulkan Video
+/// trabaja en paralelo; el núcleo no debe atribuir un chunk retrasado al frame
+/// que casualmente estaba codificando cuando llegó.
+pub struct VulkanEncodedFrame {
+    pub pts_ms: u64,
+    pub frame: EncodedFrame,
+}
+
 pub struct VulkanVideoEncoder {
     encoder: InnerEncoder,
     rgba_converter: WgpuRgbaToNv12Converter,
@@ -78,6 +87,9 @@ pub struct VulkanVideoEncoder {
     abr: bool,
     real_time: bool,
     frame_index: u64,
+    next_output_index: u64,
+    input_pts: BTreeMap<u64, u64>,
+    pending: BTreeMap<u64, EncodedFrame>,
     config_sent: bool,
     zero_copy_logged: bool,
     chunks_tx: Sender<gpu_video::EncodedOutputChunk<Vec<u8>>>,
@@ -145,6 +157,9 @@ impl VulkanVideoEncoder {
             abr,
             real_time,
             frame_index: 0,
+            next_output_index: 0,
+            input_pts: BTreeMap::new(),
+            pending: BTreeMap::new(),
             config_sent: false,
             zero_copy_logged: false,
             chunks_tx,
@@ -179,7 +194,8 @@ impl VulkanVideoEncoder {
         &mut self,
         frame: &PixelBuffer,
         force_keyframe: bool,
-    ) -> Result<EncodedFrame, String> {
+        pts_ms: u64,
+    ) -> Result<Vec<VulkanEncodedFrame>, String> {
         if frame.width() != self.width as usize
             || frame.height() != self.height as usize
             || !frame.is_planar()
@@ -193,7 +209,7 @@ impl VulkanVideoEncoder {
             return Err("formato de frame no admitido".into());
         }
         if let Some(gpu_texture) = frame.gpu_texture() {
-            return self.encode_gpu_rgba(gpu_texture, force_keyframe);
+            return self.encode_gpu_rgba(gpu_texture, force_keyframe, pts_ms);
         }
         let texture = self.encoder.input_texture()?;
         {
@@ -217,7 +233,7 @@ impl VulkanVideoEncoder {
                 self.height.div_ceil(2) as usize,
             )?;
         }
-        self.encode_texture(texture, force_keyframe)
+        self.encode_texture(texture, force_keyframe, pts_ms)
     }
 
     /// Convierte una textura RGBA/BGRA del dispositivo compartido a la entrada
@@ -226,7 +242,8 @@ impl VulkanVideoEncoder {
         &mut self,
         texture: &wgpu::Texture,
         force_keyframe: bool,
-    ) -> Result<EncodedFrame, String> {
+        pts_ms: u64,
+    ) -> Result<Vec<VulkanEncodedFrame>, String> {
         if texture.width() != self.width || texture.height() != self.height {
             return Err("la textura GPU no tiene el tamaño configurado".into());
         }
@@ -251,9 +268,9 @@ impl VulkanVideoEncoder {
         self.rgba_converter
             .convert(&mut commands, &input_bind_group, input.texture());
         self.shared.queue.submit(std::iter::once(commands.finish()));
-        let result = self.encode_texture(input, force_keyframe);
-        // La conversión y la codificación son síncronas en esta integración; al
-        // volver ya pueden soltarse el bind group y su vista de la textura RGBA.
+        let result = self.encode_texture(input, force_keyframe, pts_ms);
+        // wgpu retiene los recursos referenciados por la submission hasta que la
+        // conversión termina en GPU, aunque el bind group se suelte al volver.
         drop(input_bind_group);
         result
     }
@@ -264,16 +281,26 @@ impl VulkanVideoEncoder {
         &mut self,
         texture: EncodeTexture,
         force_keyframe: bool,
-    ) -> Result<EncodedFrame, String> {
-        let pts = self.frame_index;
+        pts_ms: u64,
+    ) -> Result<Vec<VulkanEncodedFrame>, String> {
+        let index = self.frame_index;
         self.frame_index += 1;
-        self.encoder.encode(texture, pts, force_keyframe)?;
-        let mut merged = EncodedFrame {
-            avcc: Vec::new(),
-            keyframe: false,
-            config: None,
-        };
+        self.input_pts.insert(index, pts_ms);
+        if let Err(error) = self.encoder.encode(texture, index, force_keyframe) {
+            self.input_pts.remove(&index);
+            return Err(error);
+        }
+        self.drain_outputs()
+    }
+
+    /// Devuelve los chunks terminados en orden de presentación. El hardware puede
+    /// solapar varias codificaciones; por eso el PTS de salida nunca es el frame
+    /// actual por coincidencia temporal, sino el índice con el que entró.
+    fn drain_outputs(&mut self) -> Result<Vec<VulkanEncodedFrame>, String> {
         while let Ok(chunk) = self.chunks_rx.try_recv() {
+            let index = chunk
+                .pts
+                .ok_or_else(|| "Vulkan Video devolvió un chunk sin PTS".to_string())?;
             let converted = match self.codec {
                 VulkanVideoCodec::H264 => {
                     convert_h264_annexb(&chunk.data, chunk.is_keyframe, &mut self.config_sent)?
@@ -282,11 +309,24 @@ impl VulkanVideoEncoder {
                     convert_hevc_annexb(&chunk.data, chunk.is_keyframe, &mut self.config_sent)?
                 }
             };
-            merged.avcc.extend_from_slice(&converted.avcc);
-            merged.keyframe |= converted.keyframe;
-            merged.config = merged.config.or(converted.config);
+            self.pending.insert(index, converted);
         }
-        Ok(merged)
+        let mut output = Vec::new();
+        while let Some(frame) = self.pending.remove(&self.next_output_index) {
+            let pts_ms = self
+                .input_pts
+                .remove(&self.next_output_index)
+                .ok_or_else(|| "Vulkan Video devolvió un PTS desconocido".to_string())?;
+            output.push(VulkanEncodedFrame { pts_ms, frame });
+            self.next_output_index += 1;
+        }
+        Ok(output)
+    }
+
+    /// Espera a las codificaciones en vuelo y devuelve sus paquetes ordenados.
+    pub fn flush(&mut self) -> Result<Vec<VulkanEncodedFrame>, String> {
+        self.encoder.flush()?;
+        self.drain_outputs()
     }
 
     pub fn input_texture(&mut self) -> Result<EncodeTexture, String> {
@@ -362,7 +402,7 @@ fn create_encoder(
                     EncoderParametersH264 {
                         input_parameters: input,
                         output_parameters: common(output, fps, keyframe_sec, real_time),
-                        max_in_flight_submissions: Some(0),
+                        max_in_flight_submissions: Some(3),
                     },
                     move |chunk| {
                         let _ = chunks_tx.send(chunk);
@@ -384,7 +424,7 @@ fn create_encoder(
                     EncoderParametersH265 {
                         input_parameters: input,
                         output_parameters: common(output, fps, keyframe_sec, real_time),
-                        max_in_flight_submissions: Some(0),
+                        max_in_flight_submissions: Some(3),
                     },
                     move |chunk| {
                         let _ = chunks_tx.send(chunk);
