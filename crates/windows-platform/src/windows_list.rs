@@ -41,6 +41,8 @@ unsafe extern "system" fn collect(hwnd:HWND,param:LPARAM)->BOOL{
             if GetWindowRect(hwnd,&mut rect).is_err()||rect.right<=rect.left||rect.bottom<=rect.top{return}
             let mut process_id=0;
             if GetWindowThreadProcessId(hwnd,Some(&mut process_id))==0{return}
+            // Avoid recursive capture of the studio itself.
+            if process_id==std::process::id(){return}
             let list=&mut *(param.0 as *mut Vec<WindowInfo>);
             list.push(WindowInfo{handle:hwnd.0 as usize,process_id,title:String::from_utf16_lossy(&title[..n as usize]),bounds:(rect.left,rect.top,rect.right,rect.bottom)});
         }
