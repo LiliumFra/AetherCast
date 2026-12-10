@@ -77,7 +77,7 @@ impl Drop for Source{
     }
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub struct VideoFormat{pub width:u32,pub height:u32,pub fps_numerator:u32,pub fps_denominator:u32,stride:u32}
+pub struct VideoFormat{pub width:u32,pub height:u32,pub fps_numerator:u32,pub fps_denominator:u32,stride:u32,pub yuv_matrix:Option<u32>,pub nominal_range:Option<u32>}
 impl VideoFormat{
     fn bytes(self)->usize{self.width as usize*self.height as usize*3/2}
 }
