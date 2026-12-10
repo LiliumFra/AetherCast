@@ -5,6 +5,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     use aethercast_portable_core::playback_clock::PlaybackClock;
     use aethercast_windows_platform::{video_source::{VideoSource,ReadFrame,VideoFrame},recording::VideoSettings,stream::VideoPublisher};
     use std::{path::Path,time::{Duration,Instant}};
+    use windows::Win32::Media::MediaFoundation::{MFVideoTransferMatrix_BT709,MFNominalRange_16_235};
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if args.is_empty(){
         println!("Usage: stream_file <video-file> <maximum-seconds:1-60> [local-port]");
@@ -35,7 +36,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // encoder's color contract. Do not silently reinterpret other sources.
     fn validate(frame:&VideoFrame,width:u32,height:u32)->Result<(),Box<dyn std::error::Error>>{
         if (frame.format.width,frame.format.height)!=(width,height)||
-            frame.format.yuv_matrix!=Some(1)||frame.format.nominal_range!=Some(2){
+            frame.format.yuv_matrix!=Some(MFVideoTransferMatrix_BT709.0 as u32)||frame.format.nominal_range!=Some(MFNominalRange_16_235.0 as u32){
             return Err("requires constant-size NV12 with explicit BT.709 limited-range metadata".into())
         }
         Ok(())
