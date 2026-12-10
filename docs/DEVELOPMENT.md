@@ -111,6 +111,7 @@ src/
     segment.rs         background removal with Vision
     browser.rs         browser source (offscreen WKWebView)
     devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)
+    seams.rs           cross-platform capture-session and frame-metadata traits
     video_encoder.rs   VideoToolbox (H.264 / HEVC)
     enhanced.rs        Twitch Enhanced Broadcasting (multitrack Enhanced RTMP)
     audio.rs           mixer and AAC (AudioToolbox)
@@ -121,7 +122,7 @@ src/
   youtube/             OAuth (PKCE, local port), Data API, chat polling
   ui/                  GPUI interface
 vendor/gpui-pre/       GPUI 0.3.12 with performance patches (see its MIDULIVE.md)
-crates/platform/       safe wrappers over macOS frameworks: all `unsafe` FFI lives here
+crates/platform/       safe wrappers over macOS frameworks and Linux APIs: all `unsafe` FFI lives here
 ```
 
 The app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (C calls, Objective-C methods `objc2` doesn't cover yet, delegates, `CVPixelBuffer` memory) lives in `crates/platform`, with a `SAFETY` comment on every block (`cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`).

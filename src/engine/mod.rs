@@ -32,6 +32,7 @@ pub mod segment;
 #[cfg(target_os = "linux")]
 #[path = "segment_linux.rs"]
 pub mod segment;
+pub mod seams;
 pub mod sys;
 #[cfg(target_os = "macos")]
 pub mod video_encoder;
@@ -46,7 +47,7 @@ pub use self::output::DestState;
 use self::audio::AudioInput;
 use self::capture::{CaptureKey, FrameSlot};
 use crate::config::VideoSettings;
-use std::any::Any;
+use self::seams::CaptureSessionHandle;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -63,7 +64,7 @@ pub fn start_capture(
     video: &VideoSettings,
     control: Option<Arc<media::VideoControl>>,
     consuming: &Arc<AtomicBool>,
-) -> Arc<dyn Any + Send + Sync> {
+) -> CaptureSessionHandle {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
     match key {
         CaptureKey::Display { display, cursor } => {
@@ -84,11 +85,11 @@ pub fn start_capture(
     }
 }
 
-pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
+pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<CaptureSessionHandle> {
     Some(Arc::new(devices::AvCapture::microphone(device, input)))
 }
 
-pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
+pub fn start_system_audio(input: Arc<AudioInput>) -> Option<CaptureSessionHandle> {
     let video = VideoSettings::default();
     Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
 }

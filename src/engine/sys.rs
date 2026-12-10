@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 pub use platform::cf::{as_cfdict, dict, set_bool};
+use super::seams::VideoFrame;
 pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
 /// Formatos de píxel compartidos por los backends (`FourCC` de CoreVideo).
@@ -34,12 +35,13 @@ pub fn now_ns() -> u64 {
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {
-    let (w, h) = (frame.width(), frame.height());
+    let metadata: &dyn VideoFrame = frame;
+    let (w, h) = (metadata.width(), metadata.height());
     if w == 0 || h == 0 {
         return false;
     }
-    let planar = frame.is_planar();
-    if !planar && frame.pixel_format() != PIXEL_FORMAT_32BGRA {
+    let planar = metadata.is_planar();
+    if !planar && metadata.pixel_format() != PIXEL_FORMAT_32BGRA {
         return false;
     }
     let Some(lock) = frame.lock_read() else { return false };

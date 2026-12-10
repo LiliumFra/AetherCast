@@ -14,6 +14,7 @@ use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::Recorder;
+use super::seams::{CaptureSession, CaptureSessionHandle};
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
@@ -24,7 +25,6 @@ use crate::config::{
 use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
-use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -214,13 +214,19 @@ type CaptureSlots = HashMap<CaptureKey, CaptureSlot>;
 /// Sesión de una captura que se está reabriendo (ver `Inner::reopen_capture`).
 struct Reopening;
 
+impl CaptureSession for Reopening {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 struct CaptureEntry {
     slot: Arc<FrameSlot>,
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
     video: Option<Arc<VideoControl>>,
     /// Sólo mientras alguna fuente visible de esta captura quita el fondo.
     segmenter: Option<Segmenter>,
-    _session: Arc<dyn Any + Send + Sync>,
+    _session: CaptureSessionHandle,
 }
 
 /// Cambio de escena en curso.
@@ -362,8 +368,8 @@ struct Inner {
 
 #[derive(Default)]
 struct AudioSessions {
-    mic: Option<(Option<String>, Arc<dyn Any + Send + Sync>)>,
-    system: Option<Arc<dyn Any + Send + Sync>>,
+    mic: Option<(Option<String>, CaptureSessionHandle)>,
+    system: Option<CaptureSessionHandle>,
 }
 
 #[derive(Clone)]
@@ -422,7 +428,7 @@ impl Inner {
             let mut captures = inner.captures.lock();
             // Si entretanto la escena dejó de necesitarla (o se volvió a crear), nada que hacer.
             let Some(entry) = captures.get_mut(&key) else { return };
-            if entry._session.downcast_ref::<Reopening>().is_none() {
+            if entry._session.as_any().downcast_ref::<Reopening>().is_none() {
                 return;
             }
             entry._session = super::start_capture(&key, entry.slot.clone(), &video, entry.video.clone(), &inner.consuming);
@@ -778,12 +784,11 @@ impl Engine {
     /// abierto funcione. Las consultas a CoreAudio/AVFoundation se hacen fuera
     /// de los cerrojos del motor para no frenar el compositor ni la interfaz.
     pub fn check_audio_devices(&self) {
-        use super::devices::AvCapture;
         let follow_default = !(self.is_streaming() || self.is_recording());
         let mixer = &self.inner.mixer;
         let mic_snapshot = self.inner.audio_sessions.lock().mic.clone();
         if let Some((device, session)) = mic_snapshot
-            && session.downcast_ref::<AvCapture>().is_some_and(|c| c.needs_restart(follow_default))
+            && session.needs_restart(follow_default)
         {
             let mut sessions = self.inner.audio_sessions.lock();
             if sessions.mic.as_ref().is_some_and(|(_, cur)| Arc::ptr_eq(cur, &session)) {
@@ -799,7 +804,7 @@ impl Engine {
                 }
             }
         }
-        let cameras: Vec<(CaptureKey, Arc<dyn Any + Send + Sync>)> = self
+        let cameras: Vec<(CaptureKey, CaptureSessionHandle)> = self
             .inner
             .captures
             .lock()
@@ -808,7 +813,7 @@ impl Engine {
             .map(|(key, entry)| (key.clone(), entry._session.clone()))
             .collect();
         for (key, session) in cameras {
-            if session.downcast_ref::<AvCapture>().is_some_and(|c| c.is_camera() && c.needs_restart(follow_default)) {
+            if session.needs_restart(follow_default) {
                 log::info!("Reabriendo la cámara ({key:?})");
                 self.inner.reopen_capture(&key);
             }
