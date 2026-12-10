@@ -38,7 +38,7 @@ impl GraphicsDevice {
     pub fn open(luid: u64) -> Result<Self> {
         for adapter in enumerate()? {
             if describe(&adapter)?.luid == luid {
-                let base: &IDXGIAdapter = (&adapter).into();
+                let base: &IDXGIAdapter = &adapter;
                 return Self::create(Some(base), D3D_DRIVER_TYPE_UNKNOWN, Some(luid));
             }
         }
