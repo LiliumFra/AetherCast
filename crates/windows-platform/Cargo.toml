@@ -1,10 +1,10 @@
 [package]
-name = "aethercast-windows-platform"
+name = "midulive-windows-platform"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
 [target.'cfg(windows)'.dependencies]
-aethercast-portable-core = { path = "../portable-core" }
+midulive-portable-core = { path = "../portable-core" }
 windows = { version = "=0.62.2", features = ["Foundation", "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Win32_System_WinRT", "Win32_System_WinRT_Graphics_Capture", "Win32_System_WinRT_Direct3D11", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Performance", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11"] }
