@@ -128,6 +128,7 @@ fn push(queue:&mut Interleaver,packet:flv::MediaPacket)->Result<()>{
 }
 fn enqueue_video(queue:&mut Interleaver,seen:&mut bool,frames:Vec<EncodedFrame>)->Result<()>{
     for frame in frames{
+        if frame.time_100ns<0{return Err("negative media timestamp".into())}
         let ts=u32::try_from(frame.time_100ns/10_000)?;
         let unit=frame.access_unit;
         let packet=flv::video_frame_track(unit.data.len(),unit.keyframe,ts,0,false,0,|out|{
