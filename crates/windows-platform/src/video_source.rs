@@ -181,3 +181,46 @@ impl VideoSource{
         Ok(ReadFrame::Frame(VideoFrame{time_100ns:time,format:self.format,nv12}))
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::recording::{Mp4Recorder,VideoSettings};
+    #[test]
+    fn recorded_file_decodes_through_production_source(){
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("aethercast-source-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let path=dir.join("source.mp4");
+        let settings=VideoSettings{width:320,height:240,fps:30,bitrate:500_000,allow_hardware:false};
+        let mut recorder=Mp4Recorder::create(&path,settings).unwrap();
+        let mut pixels=vec![128;settings.frame_bytes().unwrap() as usize];
+        for i in 0..30u8{
+            pixels[..320*240].fill(32+i*4);
+            recorder.write_nv12(&pixels).unwrap();
+        }
+        recorder.finish().unwrap();
+        let mut source=VideoSource::open_file(&path).unwrap();
+        assert_eq!((source.format().width,source.format().height),(320,240));
+        let mut count=0;
+        let mut last=None;
+        let mut ended=false;
+        for _ in 0..128{
+            match source.read().unwrap(){
+                ReadFrame::Frame(frame)=>{
+                    assert_eq!(frame.nv12.len(),320*240*3/2);
+                    assert!(last.is_none_or(|t|frame.time_100ns>=t));
+                    last=Some(frame.time_100ns);count+=1;
+                }
+                ReadFrame::Gap=>{},
+                ReadFrame::End=>{ended=true;break}
+            }
+        }
+        assert!(ended);
+        assert_eq!(count,30);
+        assert!(matches!(source.read().unwrap(),ReadFrame::End));
+    }
+}
