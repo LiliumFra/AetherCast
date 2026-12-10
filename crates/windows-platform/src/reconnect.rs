@@ -71,6 +71,7 @@ impl ReconnectingPublisher{
     pub fn publish(&mut self,nv12:&[u8],pcm:Option<&[u8]>)->Result<ConnectionState>{
         if self.terminal{return Ok(ConnectionState::Exhausted)}
         let Some(session)=self.session.as_mut() else{return Ok(ConnectionState::Waiting)};
+        if self.audio.is_some()!=pcm.is_some(){return Err("audio input does not match session".into())}
         let result=(||{
             session.publish_nv12(nv12)?;
             match (self.audio,pcm){
@@ -85,8 +86,8 @@ impl ReconnectingPublisher{
         Ok(ConnectionState::Ready)
     }
     pub fn finish(mut self)->Result<()>{
-        if let Some(session)=self.session.take(){session.finish()?;}
-        Ok(())
+        let session=self.session.take().ok_or("cannot finalize disconnected RTMP session")?;
+        session.finish()
     }
 }
 #[cfg(test)]
