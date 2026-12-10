@@ -353,6 +353,7 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     println!("ARCHIVO {}", path.display());
+    engine.shutdown();
     0
 }
 

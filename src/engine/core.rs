@@ -364,6 +364,8 @@ struct Inner {
     /// Con qué compone el compositor (lo actualiza su hilo).
     renderer: Mutex<Renderer>,
     enhanced: enhanced_session::Shared,
+    /// Hilos del motor, para apagarlos antes de soltar los recursos nativos.
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -571,12 +573,13 @@ impl Engine {
             gpu: Mutex::new(GpuSampler::default()),
             renderer: Mutex::new(Renderer::Pending),
             enhanced: enhanced_session::Shared::default(),
+            threads: Mutex::new(Vec::new()),
         });
         // VideoToolbox puede tardar en aplicar un bitrate. El compositor sólo
         // avisa al hilo de control y nunca espera a que termine ese ajuste.
         let (adapt_tx, adapt_rx) = crossbeam_channel::bounded(1);
         let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
+        let bitrate_thread = std::thread::Builder::new()
             .name("midulive-bitrate".into())
             .spawn(move || {
                 let mut next_revive = Instant::now();
@@ -592,10 +595,11 @@ impl Engine {
             })
             .expect("spawn bitrate thread");
         let weak = Arc::downgrade(&inner);
-        std::thread::Builder::new()
+        let compositor_thread = std::thread::Builder::new()
             .name("midulive-compositor".into())
             .spawn(move || compositor_loop(weak, adapt_tx))
             .expect("spawn compositor thread");
+        inner.threads.lock().extend([bitrate_thread, compositor_thread]);
         let engine = Self { inner };
         engine.inner.sync_captures();
         engine.apply_audio(&config.audio);
@@ -1440,6 +1444,13 @@ impl Engine {
         self.inner.captures.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();
         *self.inner.audio_sessions.lock() = AudioSessions::default();
+        let threads = std::mem::take(&mut *self.inner.threads.lock());
+        let current = std::thread::current().id();
+        for thread in threads {
+            if thread.thread().id() != current {
+                let _ = thread.join();
+            }
+        }
     }
 }
 

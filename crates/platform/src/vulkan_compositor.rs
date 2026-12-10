@@ -97,9 +97,10 @@ impl Nv12FrameData {
 
 /// Contexto persistente de composición Vulkan/wgpu.
 pub struct VulkanCompositor {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    adapter_name: String,
+    // Rust destruye los campos en orden de declaración. Los recursos hijos deben
+    // liberarse antes que `queue`/`device`; en NVIDIA, si un bind group queda como
+    // última referencia del contexto wgpu, el driver puede segfaultar al salir.
+    targets: HashMap<(u32, u32, bool, bool), TargetResources>,
     color_pipeline: wgpu::RenderPipeline,
     bgra_pipeline: wgpu::RenderPipeline,
     nv12_pipeline: wgpu::RenderPipeline,
@@ -110,7 +111,9 @@ pub struct VulkanCompositor {
     nv12_layout: wgpu::BindGroupLayout,
     convert_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    targets: HashMap<(u32, u32, bool, bool), TargetResources>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    adapter_name: String,
 }
 
 struct TargetResources {
@@ -275,20 +278,20 @@ impl VulkanCompositor {
         });
         let adapter_name = info.name;
         Ok(Self {
-            device,
-            queue,
-            adapter_name,
+            targets: HashMap::new(),
             color_pipeline,
             bgra_pipeline,
             nv12_pipeline,
             convert_pipeline,
             uv_convert_pipeline: convert_uv_pipeline,
-            convert_layout,
             uniform_layout,
             bgra_layout,
             nv12_layout,
+            convert_layout,
             sampler,
-            targets: HashMap::new(),
+            queue,
+            device,
+            adapter_name,
         })
     }
 
