@@ -362,8 +362,9 @@ fn video_enum_format_pod(dma_buf: bool) -> Vec<u8> {
     if dma_buf {
         // DRM_FORMAT_MOD_LINEAR. Es el único modificador que anunciamos hasta
         // implementar la enumeración completa de modificadores Vulkan; si el
-        // productor no puede usarlo seguirá negociando MemFd/SHM.
-        property_choice_longs(&mut body, SPA_FORMAT_VIDEO_modifier, &[0]);
+        // productor no puede usarlo seguirá negociando MemFd/SHM. El valor por
+        // defecto se repite como primera alternativa porque así intersectan los Choice/Enum de SPA.
+        property_choice_longs(&mut body, SPA_FORMAT_VIDEO_modifier, &[0, 0]);
     }
     property_choice_rectangles(&mut body, SPA_FORMAT_VIDEO_size, (1280, 720), (1, 1), (4096, 4096));
     property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_framerate, (30, 1), (0, 1), (1000, 1));
