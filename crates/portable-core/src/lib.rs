@@ -19,3 +19,6 @@ pub mod timing;
 
 #[path = "../../../src/pixel_conversion.rs"]
 pub mod pixel_conversion;
+
+#[path = "../../../src/avc.rs"]
+pub mod avc;
