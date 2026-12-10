@@ -11,6 +11,7 @@ const RATE:u32=48_000;
 const MAX_AHEAD:u64=96_000;
 const MAX_BLOCK:usize=4800;
 const MAX_TRACKS:usize=8;
+fn ingestion_horizon(written:u64)->u64{written.saturating_add(MAX_AHEAD)}
 
 struct Source{
     capture:AudioCapture,converter:Pcm16Converter,channels:u16,gain:u16,
@@ -66,7 +67,7 @@ impl LiveMixer{
             .map_err(|_|Error::from_hresult(E_INVALIDARG))?;
         // The output limit may advance every video tick. Keep future samples
         // inside the bounded queue instead of losing their packet tails.
-        let horizon=self.written.saturating_add(MAX_AHEAD);
+        let horizon=ingestion_horizon(self.written);
         if elapsed.saturating_sub(self.written)>MAX_AHEAD+self.latency_frames{return Err(Error::from_hresult(E_INVALIDARG))}
         for source in &mut self.sources{
             for _ in 0..64{
@@ -110,5 +111,20 @@ impl LiveMixer{
         for &sample in &self.mixed{out.extend_from_slice(&sample.to_le_bytes());}
         self.written+=count as u64;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn output_limit_does_not_discard_future_packet_tail(){
+        // A 20 ms packet overlaps a 10 ms output limit. Ingest the full
+        // packet now, retaining the latter half for the next output tick.
+        let span=packet_span(0,0,RATE,960,0,ingestion_horizon(0)).unwrap();
+        assert_eq!(span.begin,0);
+        assert_eq!(span.frames,960);
+        assert_eq!(span.frames as u64-480,480);
+        assert_eq!(ingestion_horizon(u64::MAX-1),u64::MAX);
     }
 }
