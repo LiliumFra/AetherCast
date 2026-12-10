@@ -65,16 +65,34 @@ cargo run --locked -p aethercast-windows-platform --example desktop_capture
 cargo run --locked -p aethercast-windows-platform --example desktop_capture -- 0
 ```
 
-The example never saves or sends images. CI enumerates outputs only; actual acquisition requires an interactive desktop. Rotation and separate cursor composition, recovery orchestration, individual window capture (Windows Graphics Capture), hardware encoding and integration into the existing application remain unimplemented. Protected content may be masked by Windows. QPC ticks are not nanoseconds; conversion and synchronization remain pending.
+The example never saves or sends images. CI enumerates outputs only; actual acquisition requires an interactive desktop. Rotation and separate cursor composition, recovery orchestration, individual window capture (Windows Graphics Capture), hardware encoding and integration into the existing application remain unimplemented. Protected content may be masked by Windows. DXGI QPC ticks are not nanoseconds; a common conversion is provided by QpcClock below, but end-to-end synchronization remains pending.
 
 [Microsoft Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) · [windows-rs 0.62.2 interface](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Dxgi/struct.IDXGIOutputDuplication.html).
+
+## Phase 5: WASAPI audio and shared clock (experimental)
+
+The previous DXGI revision passed Windows and Linux CI ([run 48463803476](https://github.com/LiliumFra/AetherCast/actions/runs/48463803476)); this verifies compilation and output enumeration, not interactive capture.
+
+`audio.rs` enumerates active capture and render endpoints, opens only an explicitly selected endpoint in shared mode, and reads native packets from microphone or render-loopback capture. COM initialization, task memory, packet release and stream teardown are managed by ownership guards. Sessions are confined to their opening thread. Packets retain the native mix-format descriptor, frame count, discontinuity and timestamp validity. Silent packets carry an empty payload and a frame count, not synthetic PCM. The mixer must decode the format and synthesize silence. There is no resampling, mixing, AAC encoding, automatic reconnect or low-latency event-driven worker yet.
+
+`clock.rs` converts positive DXGI QPC ticks to 100 ns units using a cached frequency and 128-bit arithmetic, matching the WASAPI clock domain. Tests cover fractional frequency, 24-hour timestamps, invalid video timestamps and the real monotonic counter. This is a shared time domain, not yet an A/V drift correction algorithm.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --example audio_capture
+# Opt in to five seconds of packet counting for a listed endpoint:
+cargo run --locked -p aethercast-windows-platform --example audio_capture -- 0
+```
+
+The diagnostic saves and transmits no audio. CI only enumerates endpoints, and a headless machine can have none. Compilation of this revision and physical audio capture remain unverified.
+
+References: [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream), [loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording), [GetBuffer timestamp and ownership contract](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer), [QPC frequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency).
 
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
-- Enumerate audio devices and implement WASAPI capture and loopback, clock synchronization and recovery.
+- Validate WASAPI capture/loopback on physical devices; implement mixer, format conversion, event-driven capture, clock drift correction and recovery.
 - Evaluate Media Foundation hardware MFTs and vendor encoders for H.264/HEVC; establish software fallback.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
