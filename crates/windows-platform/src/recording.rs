@@ -176,7 +176,11 @@ impl Mp4Recorder {
     /// Finalize the MP4 container. Errors propagate; no success on Drop.
     pub fn finish(self) -> Result<()> {
         // SAFETY: owned writer is live; consuming self prevents a second finalization.
-        unsafe { self.writer.Finalize() }
+        unsafe { self.writer.Finalize()? };
+        if self.failed || self.next_index == 0 {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        Ok(())
     }
 }
 
