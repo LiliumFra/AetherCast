@@ -14,7 +14,7 @@ use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
 use super::recorder::Recorder;
-use super::seams::{CaptureSession, CaptureSessionHandle};
+use super::seams::{CaptureSession, CaptureSessionHandle, SegmentationHandle, VideoEncoderHandle};
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
@@ -140,7 +140,7 @@ impl AudioFanout {
 
 /// Codificador y reparto de un lienzo.
 struct Pipeline {
-    encoder: Arc<VideoEncoder>,
+    encoder: VideoEncoderHandle,
     kind: EncoderKind,
     hub: Arc<Hub>,
     info: SessionInfo,
@@ -225,7 +225,7 @@ struct CaptureEntry {
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
     video: Option<Arc<VideoControl>>,
     /// Sólo mientras alguna fuente visible de esta captura quita el fondo.
-    segmenter: Option<Segmenter>,
+    segmenter: Option<SegmentationHandle>,
     _session: CaptureSessionHandle,
 }
 
@@ -515,8 +515,10 @@ impl Inner {
         }
         for (key, entry) in captures.iter_mut() {
             let wanted = segmented.get(key).copied();
-            if entry.segmenter.as_ref().map(|s| s.fast) != wanted {
-                entry.segmenter = wanted.map(|fast| Segmenter::start(entry.slot.clone(), fast, self.consuming.clone()));
+            if entry.segmenter.as_ref().map(|s| s.fast()) != wanted {
+                entry.segmenter = wanted.map(|fast| {
+                    Box::new(Segmenter::start(entry.slot.clone(), fast, self.consuming.clone())) as SegmentationHandle
+                });
             }
         }
         // Varias fuentes pueden compartir un vídeo: suena si alguna no está
@@ -537,7 +539,7 @@ impl Inner {
         }
         // El render lee una instantánea inmutable, incluso mientras se abre una captura nueva.
         *self.capture_slots.lock() = Arc::new(captures.iter().map(|(key, entry)| {
-            (key.clone(), CaptureSlot { raw: entry.slot.clone(), mask: entry.segmenter.as_ref().map(|s| s.output.clone()) })
+            (key.clone(), CaptureSlot { raw: entry.slot.clone(), mask: entry.segmenter.as_ref().map(|s| s.output()) })
         }).collect());
     }
 
@@ -992,7 +994,7 @@ impl Engine {
             quality: None,
         };
         let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let encoder: VideoEncoderHandle = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -1082,7 +1084,7 @@ impl Engine {
             quality: out.record_quality.vt_quality(),
         };
         let sink_hub = hub.clone();
-        let encoder = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
+        let encoder: VideoEncoderHandle = Arc::new(VideoEncoder::new(&encoder_cfg, Box::new(move |pkt| sink_hub.push(&pkt)))?);
         let mut guard = self.inner.session.lock();
         let session = self.ensure_session(&mut guard, config)?;
         session.audio.add(&hub);
@@ -1752,7 +1754,7 @@ fn shown_output<'a>(twitch: &'a Option<(PixelBuffer, bool)>, out: &'a Option<Pix
 }
 
 /// Peticiones de keyframe a un codificador de una sola pista (sin retenerlo).
-fn requester_for(encoder: &Arc<VideoEncoder>) -> KeyframeRequester {
+fn requester_for(encoder: &VideoEncoderHandle) -> KeyframeRequester {
     let weak = Arc::downgrade(encoder);
     Arc::new(move |_, need| {
         if let Some(encoder) = weak.upgrade() {

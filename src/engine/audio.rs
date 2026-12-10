@@ -1,6 +1,7 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
+use super::seams::AudioEncoderHandle;
 use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
@@ -559,10 +560,10 @@ fn soft_clip(s: f32) -> f32 {
 pub use platform::aac::AacEncoder;
 
 /// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
-fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
+fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AudioEncoderHandle> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
     match AacEncoder::new(SAMPLE_RATE, rate, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
-        Ok(encoder) => Ok(encoder),
+        Ok(encoder) => Ok(Box::new(encoder)),
         Err(status) => bail!(
             "{}",
             trf!(
@@ -578,7 +579,7 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
 pub type AudioSinkFn = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
 struct Encoding {
-    encoder: AacEncoder,
+    encoder: AudioEncoderHandle,
     sink: AudioSinkFn,
     started: Instant,
     /// Frecuencia del AAC. Las posiciones de abajo van en muestras a esta frecuencia.

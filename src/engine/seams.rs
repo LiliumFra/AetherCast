@@ -64,6 +64,119 @@ pub trait CaptureSession: Send + Sync + 'static {
 
 pub type CaptureSessionHandle = Arc<dyn CaptureSession>;
 
+/// Contrato de codificador de vídeo usado por el núcleo. La implementación
+/// concreta cambia entre VideoToolbox, Vulkan Video, NVENC y OpenH264 según la
+/// plataforma/capacidades, pero el control de bitrate, keyframes, tamaños y
+/// consumo de frames queda fuera de esos backends.
+pub trait VideoEncoderSeam: Send + Sync + 'static {
+    /// `Some(true)` si usa hardware, `Some(false)` si es software y `None` si el
+    /// backend no lo informa.
+    fn hardware(&self) -> Option<bool>;
+    /// Puede consumir `PixelBuffer::gpu_texture()` sin readback CPU.
+    fn accepts_gpu_frames(&self) -> bool {
+        false
+    }
+    fn bitrate_kbps(&self) -> u32;
+    fn set_bitrate(&self, kbps: u32) -> bool;
+    fn request(&self, need: super::video_encoder::KeyframeNeed);
+    fn encode_at(
+        &self,
+        frame: &platform::cv::PixelBuffer,
+        pts_ms: u64,
+        duration_ms: u64,
+        tick: super::video_encoder::FrameTick,
+    ) -> bool;
+    fn frames_encoded(&self) -> u64;
+    fn frames_failed(&self) -> u64;
+}
+
+impl VideoEncoderSeam for super::video_encoder::VideoEncoder {
+    fn hardware(&self) -> Option<bool> {
+        super::video_encoder::VideoEncoder::hardware(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepts_gpu_frames(&self) -> bool {
+        super::video_encoder::VideoEncoder::accepts_gpu_frames(self)
+    }
+
+    fn bitrate_kbps(&self) -> u32 {
+        super::video_encoder::VideoEncoder::bitrate_kbps(self)
+    }
+
+    fn set_bitrate(&self, kbps: u32) -> bool {
+        super::video_encoder::VideoEncoder::set_bitrate(self, kbps)
+    }
+
+    fn request(&self, need: super::video_encoder::KeyframeNeed) {
+        super::video_encoder::VideoEncoder::request(self, need);
+    }
+
+    fn encode_at(
+        &self,
+        frame: &platform::cv::PixelBuffer,
+        pts_ms: u64,
+        duration_ms: u64,
+        tick: super::video_encoder::FrameTick,
+    ) -> bool {
+        super::video_encoder::VideoEncoder::encode_at(self, frame, pts_ms, duration_ms, tick)
+    }
+
+    fn frames_encoded(&self) -> u64 {
+        super::video_encoder::VideoEncoder::frames_encoded(self)
+    }
+
+    fn frames_failed(&self) -> u64 {
+        super::video_encoder::VideoEncoder::frames_failed(self)
+    }
+}
+
+pub type VideoEncoderHandle = Arc<dyn VideoEncoderSeam>;
+
+/// Contrato del codificador AAC usado por el mezclador. La implementación es
+/// AudioToolbox en macOS y SoundKit en Linux; ambas consumen bloques PCM f32 y
+/// devuelven access units AAC crudos retenidos internamente por el backend.
+pub trait AudioEncoderSeam: Send + 'static {
+    fn leading_frames(&self) -> u32;
+    fn encode<'a>(&'a mut self, pcm: &[f32]) -> Result<Option<&'a [u8]>, i32>;
+    fn reset(&mut self);
+}
+
+impl AudioEncoderSeam for super::audio::AacEncoder {
+    fn leading_frames(&self) -> u32 {
+        super::audio::AacEncoder::leading_frames(self)
+    }
+
+    fn encode<'a>(&'a mut self, pcm: &[f32]) -> Result<Option<&'a [u8]>, i32> {
+        super::audio::AacEncoder::encode(self, pcm)
+    }
+
+    fn reset(&mut self) {
+        super::audio::AacEncoder::reset(self);
+    }
+}
+
+pub type AudioEncoderHandle = Box<dyn AudioEncoderSeam>;
+
+/// Sesión de segmentación de persona. El núcleo sólo necesita saber su modo y
+/// dónde publica los pares frame/máscara; Vision/tract quedan tras el trait.
+pub trait SegmentationSeam: Send + Sync + 'static {
+    fn fast(&self) -> bool;
+    fn output(&self) -> Arc<super::capture::MaskedSlot>;
+}
+
+impl SegmentationSeam for super::segment::Segmenter {
+    fn fast(&self) -> bool {
+        self.fast
+    }
+
+    fn output(&self) -> Arc<super::capture::MaskedSlot> {
+        self.output.clone()
+    }
+}
+
+pub type SegmentationHandle = Box<dyn SegmentationSeam>;
+
 impl CaptureSession for super::devices::ScreenCapture {
     fn as_any(&self) -> &dyn Any {
         self

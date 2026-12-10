@@ -34,6 +34,21 @@ if python3 -c 'import PIL' 2>/dev/null; then
 fi
 
 INSTALLED_SIZE=$(du -sk "$ROOT" | cut -f1)
+# `dpkg-shlibdeps` calcula versiones mínimas de las bibliotecas enlazadas.
+# Vulkan/X11/Wayland/Pulse se cargan dinámicamente o sólo se usan en algunos
+# backends, así que se mantienen explícitos aunque no aparezcan como NEEDED.
+DEPENDS="libasound2, libgtk-3-0, libpipewire-0.3-0, libpulse0, libstdc++6, libvulkan1, libwayland-client0, libwebkit2gtk-4.1-0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
+if command -v dpkg-shlibdeps >/dev/null 2>&1; then
+	SHLIB_ROOT=$(mktemp -d)
+	BIN="$PWD/target/release/midulive"
+	mkdir -p "$SHLIB_ROOT/debian"
+	printf 'Source: midulive\nPackage: midulive\n' > "$SHLIB_ROOT/debian/control"
+	if SHLIBS=$(cd "$SHLIB_ROOT" && dpkg-shlibdeps -O "$BIN" 2>/dev/null); then
+		SHLIBS=${SHLIBS#shlibs:Depends=}
+		DEPENDS="$SHLIBS, libvulkan1, libwayland-client0, libx11-6, libpulse0"
+	fi
+	rm -rf "$SHLIB_ROOT"
+fi
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: $PKG
 Version: $VERSION
@@ -42,7 +57,7 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
 Maintainer: midulive contributors
-Depends: libasound2, libgtk-3-0, libpipewire-0.3-0, libpulse0, libstdc++6, libvulkan1, libwayland-client0, libwebkit2gtk-4.1-0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Depends: $DEPENDS
 Recommends: xdg-desktop-portal, pipewire, wireplumber, ffmpeg
 Description: Live streaming studio
  Midulive composes scenes, streams to RTMP destinations and records locally.

@@ -49,7 +49,7 @@ Environment variables with the same names work too, at build time or at run time
 ./scripts/release.sh --dry-run   # only build and zip the current version in dist/
 ```
 
-The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds the app on a macOS runner, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
+The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and validates the app on macOS and Linux runners, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, `Midulive-X.Y.Z-linux-amd64.deb`, their SHA-256 files and notes grouped from the conventional commits since the previous tag. The Linux job runs the software selftest before packaging; `scripts/package-linux.sh` derives linked-library dependencies with `dpkg-shlibdeps` and keeps dynamically loaded Vulkan/X11/Wayland/PulseAudio backends explicit. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
 
 Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
 
@@ -111,7 +111,7 @@ src/
     segment.rs         background removal with Vision
     browser.rs         browser source (offscreen WKWebView)
     devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)
-    seams.rs           cross-platform capture-session and frame-metadata traits
+    seams.rs           cross-platform capture-session, frame, video/audio-encoder and segmentation traits
     video_encoder.rs   VideoToolbox (H.264 / HEVC)
     enhanced.rs        Twitch Enhanced Broadcasting (multitrack Enhanced RTMP)
     audio.rs           mixer and AAC (AudioToolbox)
