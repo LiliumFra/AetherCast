@@ -324,17 +324,49 @@ fn overlay_cursor(
     }
     let left = i32::from(cursor.x) - i32::from(cursor.xhot) - root_x;
     let top = i32::from(cursor.y) - i32::from(cursor.yhot) - root_y;
-    for cy in 0..usize::from(cursor.height) {
+    blend_cursor_image(
+        &cursor.cursor_image,
+        usize::from(cursor.width),
+        usize::from(cursor.height),
+        left,
+        top,
+        pixels,
+        width,
+        height,
+        stride,
+    );
+}
+
+fn blend_cursor_image(
+    cursor_image: &[u32],
+    cursor_width: usize,
+    cursor_height: usize,
+    left: i32,
+    top: i32,
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+) {
+    if cursor_width == 0
+        || cursor_height == 0
+        || cursor_image.len() < cursor_width * cursor_height
+        || stride < width * 4
+        || pixels.len() < stride * height
+    {
+        return;
+    }
+    for cy in 0..cursor_height {
         let dst_y = top + cy as i32;
         if dst_y < 0 || dst_y >= height as i32 {
             continue;
         }
-        for cx in 0..usize::from(cursor.width) {
+        for cx in 0..cursor_width {
             let dst_x = left + cx as i32;
             if dst_x < 0 || dst_x >= width as i32 {
                 continue;
             }
-            let argb = cursor.cursor_image[cy * usize::from(cursor.width) + cx];
+            let argb = cursor_image[cy * cursor_width + cx];
             let alpha = ((argb >> 24) & 255) as u32;
             if alpha == 0 {
                 continue;
@@ -438,6 +470,20 @@ mod tests {
         assert_eq!(channel(0xff0000, 0xff0000), 255.0);
         assert_eq!(channel(0x00f800, 0x00f800), 255.0);
         assert_eq!(channel(0x000000, 0xff0000), 0.0);
+    }
+
+    #[test]
+    fn cursor_image_blends_and_clips_bgr_pixels() {
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        let cursor = [0xffff0000, 0x8000ff00];
+        blend_cursor_image(&cursor, 2, 1, 1, 1, &mut pixels, 4, 4, 16);
+        let red = 16 + 4;
+        assert_eq!(&pixels[red..red + 3], &[0, 0, 255]);
+        let green = red + 4;
+        assert_eq!(&pixels[green..green + 3], &[0, 128, 0]);
+        assert_eq!(&pixels[..3], &[0, 0, 0]);
+
+        blend_cursor_image(&cursor, 2, 1, -1, -1, &mut pixels, 4, 4, 16);
     }
 
     #[test]
