@@ -61,7 +61,7 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
         if layer.texture.dimensions()!=(iw,ih)||l<0||t<0||r<=l||b<=t||r>width as i32||b>height as i32||
             !layer.opacity.is_finite()||!(0.0..=1.0).contains(&layer.opacity){return Err(Error::from_hresult(E_INVALIDARG))}
         // SAFETY: live device child returns its owned device.
-        if unsafe{layer.texture.texture.GetDevice()?}!=*device{return Err(Error::from_hresult(E_INVALIDARG))}
+        if unsafe{layer.texture.texture.GetDevice()?}!=device.clone(){return Err(Error::from_hresult(E_INVALIDARG))}
     }
     let vd:ID3D11VideoDevice=device.cast()?;
     let vc:ID3D11VideoContext1=context.cast()?;
@@ -71,7 +71,8 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
     // inputs and output. All temporary view references are owned by Streams.
     unsafe{
         let en=vd.CreateVideoProcessorEnumerator(&desc)?;
-        let caps=en.GetVideoProcessorCaps()?;
+        let mut caps=D3D11_VIDEO_PROCESSOR_CAPS::default();
+        en.GetVideoProcessorCaps(&mut caps)?;
         if layers.len()>caps.MaxInputStreams as usize||layers.len()>caps.MaxStreamStates as usize||caps.RateConversionCapsCount==0||
             en.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32==0||
             en.CheckVideoProcessorFormat(format)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32==0||
