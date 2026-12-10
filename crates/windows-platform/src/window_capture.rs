@@ -70,11 +70,20 @@ impl WindowCapture{
     /// transition frame. No underlying frame-pool texture escapes its guard.
     pub fn next_frame(&mut self)->Result<Option<&BgraTexture>>{
         if self.closed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::from_hresult(E_FAIL))}
-        let frame=match self.pool.TryGetNextFrame(){
-            Ok(f)=>FrameGuard(f),
-            Err(e) if e.code()==E_POINTER=>return Ok(None),
-            Err(e)=>return Err(e),
-        };
+        // Inspired by the pending-frame fix in jonathanmanchego/midulive
+        // (windows-port). In our polling model, consume a bounded burst and
+        // keep the newest available frame rather than lagging behind the pool.
+        // Never discard the final update merely because no later frame arrives.
+        let mut latest=None;
+        for _ in 0..4{
+            match self.pool.TryGetNextFrame(){
+                Ok(frame)=>latest=Some(FrameGuard(frame)),
+                Err(e) if e.code()==E_POINTER=>break,
+                Err(e)=>return Err(e),
+            }
+        }
+        let Some(frame)=latest else{return Ok(None)};
+        if self.closed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::from_hresult(E_FAIL))}
         let size=frame.0.ContentSize()?;
         if size.Width<=0||size.Height<=0{return Ok(None)}
         if (size.Width,size.Height)!=self.size{
