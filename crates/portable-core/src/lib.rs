@@ -22,3 +22,6 @@ pub mod pixel_conversion;
 
 #[path = "../../../src/avc.rs"]
 pub mod avc;
+
+#[path = "../../../src/audio_timeline.rs"]
+pub mod audio_timeline;
