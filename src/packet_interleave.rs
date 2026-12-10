@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Bounded, timestamp-ordered two-track queue. Backpressure is an error rather
+//! than silent frame loss. Each track must submit nondecreasing timestamps.
+use std::collections::VecDeque;
+use crate::flv::{MediaPacket,PacketKind};
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum QueueError { UnexpectedTrack, Timestamp, Capacity }
+pub struct Interleaver{
+    video:VecDeque<MediaPacket>,audio:VecDeque<MediaPacket>,
+    last:[Option<u32>;2],bytes:usize,audio_enabled:bool,
+}
+impl Interleaver{
+    pub fn new(audio_enabled:bool)->Self{
+        Self{video:VecDeque::new(),audio:VecDeque::new(),last:[None;2],bytes:0,audio_enabled}
+    }
+    pub fn push(&mut self,packet:MediaPacket)->Result<(),QueueError>{
+        let i=match packet.kind{PacketKind::Video=>0,PacketKind::Audio if self.audio_enabled=>1,_=>return Err(QueueError::UnexpectedTrack)};
+        if self.last[i].is_some_and(|t|packet.ts_ms<t){return Err(QueueError::Timestamp)}
+        let bytes=self.bytes.checked_add(packet.data.len()).ok_or(QueueError::Capacity)?;
+        if bytes>32*1024*1024||self.video.len()+self.audio.len()>=2048{return Err(QueueError::Capacity)}
+        self.last[i]=Some(packet.ts_ms);self.bytes=bytes;
+        if i==0{self.video.push_back(packet)}else{self.audio.push_back(packet)}
+        Ok(())
+    }
+    /// While streaming, hold packets until both tracks can establish order.
+    /// At finalization both producers have ended, so drain every packet.
+    pub fn pop(&mut self,finished:bool)->Option<MediaPacket>{
+        let video=self.video.front().map(|p|p.ts_ms);
+        let audio=self.audio.front().map(|p|p.ts_ms);
+        let packet=match(video,audio){
+            (Some(v),Some(a)) if v<=a=>self.video.pop_front(),
+            (Some(_),Some(_))=>self.audio.pop_front(),
+            (Some(_),None) if finished||!self.audio_enabled=>self.video.pop_front(),
+            (None,Some(_)) if finished=>self.audio.pop_front(),
+            _=>None,
+        }?;
+        self.bytes-=packet.data.len();
+        Some(packet)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn packet(kind:PacketKind,ts_ms:u32,header:bool)->MediaPacket{
+        MediaPacket{kind,ts_ms,data:vec![1].into(),keyframe:false,header,track:0}
+    }
+    #[test]
+    fn interleave_preserves_track_order_and_headers(){
+        let mut q=Interleaver::new(true);
+        q.push(packet(PacketKind::Video,0,true)).unwrap();
+        q.push(packet(PacketKind::Video,0,false)).unwrap();
+        assert!(q.pop(false).is_none());
+        q.push(packet(PacketKind::Audio,0,true)).unwrap();
+        q.push(packet(PacketKind::Audio,0,false)).unwrap();
+        q.push(packet(PacketKind::Video,33,false)).unwrap();
+        q.push(packet(PacketKind::Audio,21,false)).unwrap();
+        assert!(q.pop(false).unwrap().header);
+        assert_eq!(q.pop(false).unwrap().kind,PacketKind::Video);
+        assert!(q.pop(false).unwrap().header);
+        assert_eq!(q.pop(false).unwrap().ts_ms,0);
+        assert_eq!(q.pop(false).unwrap().ts_ms,21);
+        assert!(q.pop(false).is_none());
+        assert_eq!(q.pop(true).unwrap().ts_ms,33);
+        assert_eq!(q.push(packet(PacketKind::Video,32,false)),Err(QueueError::Timestamp));
+    }
+    #[test]
+    fn capacity_is_bounded_and_video_only_never_waits(){
+        let mut q=Interleaver::new(true);
+        for t in 0..2048{q.push(packet(PacketKind::Video,t,false)).unwrap();}
+        assert_eq!(q.push(packet(PacketKind::Video,2048,false)),Err(QueueError::Capacity));
+        let mut q=Interleaver::new(false);
+        q.push(packet(PacketKind::Video,0,false)).unwrap();
+        assert!(q.pop(false).is_some());
+    }
+}
