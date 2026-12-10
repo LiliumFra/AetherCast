@@ -91,6 +91,9 @@ pub mod vulkan_shared;
 pub mod vulkan_video;
 #[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "linux")]
+#[path = "web_linux.rs"]
+pub mod web;
 
 /// Ejecuta una función en el contexto de autorelease del sistema operativo.
 /// En Linux no existe autoreleasepool: es una llamada directa.

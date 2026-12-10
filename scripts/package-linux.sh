@@ -42,8 +42,8 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_SIZE
 Maintainer: midulive contributors
-Depends: libasound2, libpipewire-0.3-0, libpulse0, libstdc++6, libvulkan1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0
-Recommends: xdg-desktop-portal, pipewire, wireplumber
+Depends: libasound2, libgtk-3-0, libpipewire-0.3-0, libpulse0, libstdc++6, libvulkan1, libwayland-client0, libwebkit2gtk-4.1-0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: xdg-desktop-portal, pipewire, wireplumber, ffmpeg
 Description: Live streaming studio
  Midulive composes scenes, streams to RTMP destinations and records locally.
  Linux Wayland capture uses xdg-desktop-portal/PipeWire; X11 uses direct capture.
