@@ -46,9 +46,10 @@ soundkit-aac = "0.14.0"
 openh264 = "0.9.10"
 rusty_nvenc = "0.6.0"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "net"] }
-x11rb = { version = "0.13.2", default-features = false, features = ["randr"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "xfixes"] }
 ash = { version = "0.38.0", default-features = false, features = ["loaded"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl", "parking_lot"] }
+wgpu-hal = { version = "30.0.2", default-features = false, features = ["vulkan"] }
 gpu-video = { path = "../../vendor/gpu-video" }
 gtk = "0.19.0"
 webkit2gtk = { version = "3.1.0", features = ["v2_40"] }

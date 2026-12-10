@@ -13,8 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xfixes::ConnectionExt as XfixesConnectionExt;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState, Visualtype, Window};
-use x11rb::protocol::{randr, xproto};
+use x11rb::protocol::{randr, xfixes, xproto};
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,15 +52,12 @@ pub struct X11Capture {
 
 impl X11Capture {
     pub fn start(target: X11Target, cursor: bool, fps: u32, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<Self, String> {
-        if cursor {
-            log::warn!("Captura X11: el cursor embebido aún no está implementado");
-        }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let thread = std::thread::Builder::new()
             .name("midulive-x11-capture".into())
             .spawn(move || {
-                if let Err(error) = run_capture(stop_thread, target, fps, on_frame) {
+                if let Err(error) = run_capture(stop_thread, target, cursor, fps, on_frame) {
                     log::warn!("Captura X11: {error}");
                 }
             })
@@ -199,13 +197,13 @@ fn windows_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Window>
     Ok(windows)
 }
 
-fn run_capture(stop: Arc<AtomicBool>, target: X11Target, fps: u32, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<(), String> {
+fn run_capture(stop: Arc<AtomicBool>, target: X11Target, cursor: bool, fps: u32, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<(), String> {
     let (conn, screen_num) = connect()?;
     let frame_time = Duration::from_secs_f64(1.0 / fps.clamp(1, 60) as f64);
     let mut pool: Option<BufferPool> = None;
     while !stop.load(Ordering::Acquire) {
         let start = Instant::now();
-        match grab_frame(&conn, screen_num, target, &mut pool) {
+        match grab_frame(&conn, screen_num, target, cursor, &mut pool) {
             Ok(Some(frame)) => on_frame(frame),
             Ok(None) => {}
             Err(error) => return Err(error),
@@ -218,19 +216,26 @@ fn run_capture(stop: Arc<AtomicBool>, target: X11Target, fps: u32, on_frame: imp
     Ok(())
 }
 
-fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, pool: &mut Option<BufferPool>) -> Result<Option<PixelBuffer>, String> {
+fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, cursor: bool, pool: &mut Option<BufferPool>) -> Result<Option<PixelBuffer>, String> {
     let screen = screen(conn, screen_num)?;
-    let (drawable, x, y, width, height) = match target {
+    let (drawable, x, y, width, height, root_x, root_y) = match target {
         X11Target::Display(id) => {
             let display = displays_on(conn, screen_num)?.into_iter().find(|display| display.id == id);
             let Some(display) = display else { return Err(format!("la salida X11 {id} ya no existe")); };
-            (screen.root, display.x, display.y, display.width, display.height)
+            (screen.root, display.x, display.y, display.width, display.height, display.x, display.y)
         }
         X11Target::Window(window) => {
             let Some(geometry) = conn.get_geometry(window).ok().and_then(|cookie| cookie.reply().ok()) else {
                 return Err(format!("la ventana X11 {window} no existe"));
             };
-            (window, 0, 0, u32::from(geometry.width), u32::from(geometry.height))
+            let translated = conn
+                .translate_coordinates(window, screen.root, 0, 0)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok());
+            let (root_x, root_y) = translated
+                .map(|reply| (i32::from(reply.dst_x), i32::from(reply.dst_y)))
+                .unwrap_or((0, 0));
+            (window, 0, 0, u32::from(geometry.width), u32::from(geometry.height), root_x, root_y)
         }
     };
     if width < 2 || height < 2 {
@@ -263,7 +268,16 @@ fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, pool:
         *pool = BufferPool::new(width, height, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601);
     }
     let Some(pool) = pool.as_ref() else { return Ok(None) };
-    convert_zpixmap(conn, &image.data, visual, width as usize, height as usize, pool)
+    let mut pixels = image.data;
+    let standard_bgr = conn.setup().image_byte_order == ImageOrder::LSB_FIRST
+        && visual.red_mask == 0xff0000
+        && visual.green_mask == 0xff00
+        && visual.blue_mask == 0xff;
+    if cursor && standard_bgr {
+        let image_stride = pixels.len() / height as usize;
+        overlay_cursor(conn, &mut pixels, width as usize, height as usize, image_stride, root_x, root_y);
+    }
+    convert_zpixmap(conn, &pixels, visual, width as usize, height as usize, pool)
 }
 
 fn visual(conn: &RustConnection, screen_num: usize, id: u32) -> Option<Visualtype> {
@@ -287,6 +301,76 @@ fn channel(pixel: u32, mask: u32) -> f32 {
     value as f32 * 255.0 / max.max(1) as f32
 }
 
+fn overlay_cursor(
+    conn: &RustConnection,
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    root_x: i32,
+    root_y: i32,
+) {
+    if conn.extension_information(xfixes::X11_EXTENSION_NAME).ok().flatten().is_none() {
+        return;
+    }
+    let Some(cursor) = conn.xfixes_get_cursor_image().ok().and_then(|cookie| cookie.reply().ok()) else {
+        return;
+    };
+    if cursor.width == 0 || cursor.height == 0 || cursor.cursor_image.len() < usize::from(cursor.width) * usize::from(cursor.height) {
+        return;
+    }
+    if stride < width * 4 || pixels.len() < stride * height {
+        return;
+    }
+    let left = i32::from(cursor.x) - i32::from(cursor.xhot) - root_x;
+    let top = i32::from(cursor.y) - i32::from(cursor.yhot) - root_y;
+    for cy in 0..usize::from(cursor.height) {
+        let dst_y = top + cy as i32;
+        if dst_y < 0 || dst_y >= height as i32 {
+            continue;
+        }
+        for cx in 0..usize::from(cursor.width) {
+            let dst_x = left + cx as i32;
+            if dst_x < 0 || dst_x >= width as i32 {
+                continue;
+            }
+            let argb = cursor.cursor_image[cy * usize::from(cursor.width) + cx];
+            let alpha = ((argb >> 24) & 255) as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let (sr, sg, sb) = (((argb >> 16) & 255) as u32, ((argb >> 8) & 255) as u32, (argb & 255) as u32);
+            let offset = dst_y as usize * stride + dst_x as usize * 4;
+            if alpha == 255 {
+                pixels[offset] = sb as u8;
+                pixels[offset + 1] = sg as u8;
+                pixels[offset + 2] = sr as u8;
+            } else {
+                let inv = 255 - alpha;
+                let blend = |src, dst: u8| ((src * alpha + u32::from(dst) * inv + 127) / 255) as u8;
+                pixels[offset] = blend(sb, pixels[offset]);
+                pixels[offset + 1] = blend(sg, pixels[offset + 1]);
+                pixels[offset + 2] = blend(sr, pixels[offset + 2]);
+            }
+        }
+    }
+}
+
+fn bt601_y(r: u8, g: u8, b: u8) -> u8 {
+    // BT.601 vídeo-range, coeficientes enteros equivalentes a 219/255·RGB + 16.
+    (((66 * r as u32 + 129 * g as u32 + 25 * b as u32 + 128) >> 8) + 16) as u8
+}
+
+fn bt601_cb(r: u8, g: u8, b: u8) -> u8 {
+    let value = (-152 * r as i32 - 298 * g as i32 + 450 * b as i32 + 512) >> 10;
+    (value + 128).clamp(16, 240) as u8
+}
+
+fn bt601_cr(r: u8, g: u8, b: u8) -> u8 {
+    let value = (450 * r as i32 - 377 * g as i32 - 73 * b as i32 + 512) >> 10;
+    (value + 128).clamp(16, 240) as u8
+}
+
 fn convert_zpixmap(
     conn: &RustConnection,
     src: &[u8],
@@ -303,40 +387,41 @@ fn convert_zpixmap(
         return Err(format!("GetImage devolvió {} bytes por fila para {width} píxeles", stride));
     }
     let little = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
+    // X11 true-color habitual: memoria B,G,R,X y máscaras 8+8+8. En ese caso
+    // evitamos completamente la extracción genérica por máscaras en cada píxel.
+    let direct_bgr = little
+        && visual.red_mask == 0xff0000
+        && visual.green_mask == 0xff00
+        && visual.blue_mask == 0xff;
     let mut out = pool.next_mut().ok_or_else(|| "no se pudo asignar el frame NV12".to_string())?;
     {
         let mut lock = out.lock().ok_or_else(|| "no se pudo bloquear el frame NV12".to_string())?;
-        {
-            let y_plane = lock.plane_mut(0).ok_or_else(|| "frame NV12 sin plano Y".to_string())?;
-            for y in 0..height {
-                let row = &src[y * stride..y * stride + width * 4];
-                let dst = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + width];
-                for x in 0..width {
-                    let rgba = pixel(&row[x * 4..x * 4 + 4], little);
-                    let r = channel(rgba, visual.red_mask);
-                    let g = channel(rgba, visual.green_mask);
-                    let b = channel(rgba, visual.blue_mask);
-                    dst[x] = (16.0 + (0.299 * r + 0.587 * g + 0.114 * b) * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8;
-                }
-            }
-        }
-        {
-            let uv_plane = lock.plane_mut(1).ok_or_else(|| "frame NV12 sin plano UV".to_string())?;
-            for cy in 0..height / 2 {
-                let y = cy * 2;
-                let row = &src[y * stride..y * stride + width * 4];
-                let dst = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + width];
-                for cx in 0..width / 2 {
-                    let x = cx * 2;
-                    let rgba = pixel(&row[x * 4..x * 4 + 4], little);
-                    let r = channel(rgba, visual.red_mask);
-                    let g = channel(rgba, visual.green_mask);
-                    let b = channel(rgba, visual.blue_mask);
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    let cb = (b - luma) / 1.772 * 224.0 / 255.0;
-                    let cr = (r - luma) / 1.402 * 224.0 / 255.0;
-                    dst[cx * 2] = (128.0 + cb).round().clamp(16.0, 240.0) as u8;
-                    dst[cx * 2 + 1] = (128.0 + cr).round().clamp(16.0, 240.0) as u8;
+        let (y_plane, uv_plane) = lock
+            .two_planes_mut()
+            .ok_or_else(|| "frame NV12 sin planos Y/UV".to_string())?;
+        for y in 0..height {
+            let row = &src[y * stride..y * stride + width * 4];
+            let dst_y = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + width];
+            let write_uv = y % 2 == 0;
+            let cy = y / 2;
+            for x in 0..width {
+                let px = &row[x * 4..x * 4 + 4];
+                let (r, g, b) = if direct_bgr {
+                    (px[2], px[1], px[0])
+                } else {
+                    let rgba = pixel(px, little);
+                    (
+                        channel(rgba, visual.red_mask) as u8,
+                        channel(rgba, visual.green_mask) as u8,
+                        channel(rgba, visual.blue_mask) as u8,
+                    )
+                };
+                dst_y[x] = bt601_y(r, g, b);
+                if write_uv && x % 2 == 0 {
+                    let cx = x / 2;
+                    let dst_uv = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + width];
+                    dst_uv[cx * 2] = bt601_cb(r, g, b);
+                    dst_uv[cx * 2 + 1] = bt601_cr(r, g, b);
                 }
             }
         }
@@ -353,5 +438,19 @@ mod tests {
         assert_eq!(channel(0xff0000, 0xff0000), 255.0);
         assert_eq!(channel(0x00f800, 0x00f800), 255.0);
         assert_eq!(channel(0x000000, 0xff0000), 0.0);
+    }
+
+    #[test]
+    fn bt601_primary_colors_match_reference_values() {
+        let cases = [
+            ((255, 0, 0), (76..=86, 85..=95, 235..=240)),
+            ((0, 255, 0), (140..=150, 49..=59, 29..=39)),
+            ((0, 0, 255), (36..=46, 235..=240, 105..=115)),
+        ];
+        for ((r, g, b), (yr, ur, vr)) in cases {
+            assert!(yr.contains(&bt601_y(r, g, b)), "Y rojo/verde/azul");
+            assert!(ur.contains(&bt601_cb(r, g, b)), "Cb rojo/verde/azul");
+            assert!(vr.contains(&bt601_cr(r, g, b)), "Cr rojo/verde/azul");
+        }
     }
 }

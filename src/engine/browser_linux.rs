@@ -114,11 +114,15 @@ fn browser_loop(
         match page.snapshot(SNAPSHOT_TIMEOUT) {
             Ok(Some(snapshot)) => {
                 failures_since = None;
-                if let Some(frame) = write_snapshot(&pool, &snapshot) {
-                    if !last.as_ref().is_some_and(|previous| same_pixels(previous, &frame, size)) {
-                        last = Some(frame.clone());
-                        slot.publish(frame);
-                    }
+                // Comparar antes de copiar evita una copia completa por tick en
+                // páginas estáticas; sólo los frames realmente nuevos entran al pool.
+                if !last
+                    .as_ref()
+                    .is_some_and(|previous| same_snapshot_pixels(previous, &snapshot, size))
+                    && let Some(frame) = write_snapshot(&pool, &snapshot)
+                {
+                    last = Some(frame.clone());
+                    slot.publish(frame);
                 }
             }
             Ok(None) => {
@@ -182,16 +186,13 @@ fn write_snapshot(pool: &BufferPool, snapshot: &platform::web::WebSnapshot) -> O
     Some(buffer.into_shared())
 }
 
-fn same_pixels(a: &PixelBuffer, b: &PixelBuffer, (w, h): (usize, usize)) -> bool {
-    if a == b {
-        return true;
-    }
-    let (Some(lock_a), Some(lock_b)) = (a.lock_read(), b.lock_read()) else { return false };
-    let (Some(pa), Some(pb)) = (lock_a.plane(0), lock_b.plane(0)) else { return false };
+fn same_snapshot_pixels(frame: &PixelBuffer, snapshot: &platform::web::WebSnapshot, (w, h): (usize, usize)) -> bool {
+    let Some(lock) = frame.lock_read() else { return false };
+    let Some(plane) = lock.plane(0) else { return false };
     let row = w * 4;
-    pa.stride >= row
-        && pb.stride >= row
-        && (0..h).all(|y| pa.row(y, row) == pb.row(y, row))
+    plane.stride >= row
+        && snapshot.data.len() >= row * h
+        && (0..h).all(|y| plane.row(y, row) == &snapshot.data[y * row..(y + 1) * row])
 }
 
 fn host_of(url: &str) -> &str {

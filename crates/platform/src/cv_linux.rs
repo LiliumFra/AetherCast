@@ -38,6 +38,12 @@ struct Storage {
     gpu_texture: Option<wgpu::Texture>,
 }
 
+fn upload_aligned_stride(row_bytes: usize) -> Option<usize> {
+    // wgpu exige bytes_per_row múltiplo de 256 en write_texture. Reservar los
+    // frames con ese paso evita reempaquetarlos en cada subida Vulkan.
+    row_bytes.div_ceil(256).checked_mul(256)
+}
+
 impl Storage {
     fn new(width: u32, height: u32, pixel_format: u32, matrix: ColorMatrix) -> Option<Self> {
         let (width, height) = (width as usize, height as usize);
@@ -46,8 +52,8 @@ impl Storage {
         }
         let planes = match pixel_format {
             PIXEL_FORMAT_32BGRA => vec![PlaneStorage {
-                data: vec![0; width.checked_mul(4)?.checked_mul(height)?],
-                stride: width * 4,
+                data: vec![0; upload_aligned_stride(width.checked_mul(4)?)?.checked_mul(height)?],
+                stride: upload_aligned_stride(width.checked_mul(4)?)?,
                 width,
                 height,
             }],
@@ -56,22 +62,26 @@ impl Storage {
                 let chroma_h = height.div_ceil(2);
                 vec![
                     PlaneStorage {
-                        data: vec![0; width.checked_mul(height)?],
-                        stride: width,
+                        data: vec![0; upload_aligned_stride(width)?.checked_mul(height)?],
+                        stride: upload_aligned_stride(width)?,
                         width,
                         height,
                     },
                     PlaneStorage {
-                        data: vec![128; chroma_w.checked_mul(2)?.checked_mul(chroma_h)?],
-                        stride: chroma_w * 2,
+                        data: vec![
+                            128;
+                            upload_aligned_stride(chroma_w.checked_mul(2)?)?
+                                .checked_mul(chroma_h)?
+                        ],
+                        stride: upload_aligned_stride(chroma_w.checked_mul(2)?)?,
                         width: chroma_w * 2,
                         height: chroma_h,
                     },
                 ]
             }
             PIXEL_FORMAT_R8 => vec![PlaneStorage {
-                data: vec![0; width.checked_mul(height)?],
-                stride: width,
+                data: vec![0; upload_aligned_stride(width)?.checked_mul(height)?],
+                stride: upload_aligned_stride(width)?,
                 width,
                 height,
             }],
@@ -161,6 +171,38 @@ impl PixelBuffer {
         })))
     }
 
+    /// Crea un frame BGRA/RGBA cuya imagen ya reside en una textura del
+    /// dispositivo Vulkan compartido (por ejemplo un DMA-BUF importado). No hay
+    /// planos CPU; el consumidor debe ser el compositor Vulkan.
+    pub fn from_gpu_bgra_texture(
+        width: u32,
+        height: u32,
+        matrix: ColorMatrix,
+        texture: wgpu::Texture,
+    ) -> Option<Self> {
+        if texture.width() != width
+            || texture.height() != height
+            || !texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !matches!(
+                texture.format(),
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        {
+            return None;
+        }
+        Some(Self(Arc::new(Storage {
+            width: width as usize,
+            height: height as usize,
+            pixel_format: PIXEL_FORMAT_32BGRA,
+            matrix,
+            p3: false,
+            planes: Vec::new(),
+            gpu_texture: Some(texture),
+        })))
+    }
+
     pub fn gpu_texture(&self) -> Option<&wgpu::Texture> {
         self.0.gpu_texture.as_ref()
     }
@@ -204,8 +246,11 @@ pub struct ReadLock<'a> {
     buf: &'a PixelBuffer,
 }
 
-impl ReadLock<'_> {
-    pub fn plane(&self, index: usize) -> Option<Plane<'_>> {
+impl<'a> ReadLock<'a> {
+    /// El almacenamiento de un `PixelBuffer` publicado es inmutable, así que los
+    /// planos pueden vivir tanto como la referencia al buffer y no sólo como el
+    /// guardián temporal. Esto evita copias defensivas al pasarlos al compositor.
+    pub fn plane(&self, index: usize) -> Option<Plane<'a>> {
         let plane = self.buf.0.planes.get(index)?;
         Some(Plane {
             data: &plane.data,
@@ -253,6 +298,30 @@ impl WriteLock<'_> {
             width: plane.width,
             height: plane.height,
         })
+    }
+
+    /// Devuelve los dos primeros planos simultáneamente. Está pensado para
+    /// conversiones NV12 de una pasada; la división de `Vec` garantiza que los
+    /// slices mutables no se solapan.
+    pub fn two_planes_mut(&mut self) -> Option<(PlaneMut<'_>, PlaneMut<'_>)> {
+        let storage = Arc::get_mut(&mut self.buf.0.0)?;
+        let (first, rest) = storage.planes.split_at_mut(1);
+        let first = first.first_mut()?;
+        let second = rest.first_mut()?;
+        Some((
+            PlaneMut {
+                data: &mut first.data,
+                stride: first.stride,
+                width: first.width,
+                height: first.height,
+            },
+            PlaneMut {
+                data: &mut second.data,
+                stride: second.stride,
+                width: second.width,
+                height: second.height,
+            },
+        ))
     }
 }
 

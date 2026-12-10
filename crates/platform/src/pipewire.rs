@@ -16,7 +16,8 @@ use ashpd::desktop::PersistMode;
 use libspa_sys::*;
 use pipewire_sys::*;
 use std::ffi::c_void;
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::collections::VecDeque;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -52,7 +53,41 @@ impl Drop for PortalCapture {
     }
 }
 
-async fn open_portal(cursor: bool) -> Result<(u32, OwnedFd), String> {
+fn portal_token_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+    Some(base.join("midulive").join("portal-restore-token"))
+}
+
+fn load_portal_token() -> Option<String> {
+    let token = std::fs::read_to_string(portal_token_path()?).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+fn save_portal_token(token: &str) {
+    let Some(path) = portal_token_path() else { return };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true).mode(0o600);
+    if let Ok(mut file) = options.open(path) {
+        use std::io::Write;
+        let _ = file.write_all(token.as_bytes());
+        let _ = file.write_all(b"\n");
+    }
+}
+
+async fn open_portal_attempt(
+    cursor: bool,
+    restore_token: Option<&str>,
+    persist_mode: PersistMode,
+) -> Result<(u32, OwnedFd, Option<String>), String> {
     let proxy = Screencast::new().await.map_err(|e| e.to_string())?;
     let session = proxy.create_session(Default::default()).await.map_err(|e| e.to_string())?;
     let cursor_mode = if cursor { CursorMode::EMBEDDED } else { CursorMode::HIDDEN };
@@ -63,8 +98,8 @@ async fn open_portal(cursor: bool) -> Result<(u32, OwnedFd), String> {
                 .set_cursor_mode(cursor_mode)
                 .set_sources(SourceType::MONITOR | SourceType::WINDOW)
                 .set_multiple(false)
-                .set_restore_token(None)
-                .set_persist_mode(PersistMode::DoNot),
+                .set_restore_token(restore_token)
+                .set_persist_mode(persist_mode),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -76,7 +111,34 @@ async fn open_portal(cursor: bool) -> Result<(u32, OwnedFd), String> {
         .map_err(|e| e.to_string())?;
     let stream = response.streams().first().ok_or("el portal no devolvió ninguna fuente")?.to_owned();
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(|e| e.to_string())?;
-    Ok((stream.pipe_wire_node_id(), fd))
+    Ok((
+        stream.pipe_wire_node_id(),
+        fd,
+        response.restore_token().map(ToOwned::to_owned),
+    ))
+}
+
+async fn open_portal(cursor: bool) -> Result<(u32, OwnedFd), String> {
+    let persistence = std::env::var("MIDULIVE_PORTAL_PERSIST")
+        .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
+        .unwrap_or(true);
+    if !persistence {
+        let (node_id, fd, _) = open_portal_attempt(cursor, None, PersistMode::DoNot).await?;
+        return Ok((node_id, fd));
+    }
+    let saved = load_portal_token();
+    let persistent = open_portal_attempt(cursor, saved.as_deref(), PersistMode::ExplicitlyRevoked).await;
+    let (node_id, fd, token) = match persistent {
+        Ok(result) => result,
+        Err(error) => {
+            log::warn!("Portal persistente no disponible; se reintenta sin restauración: {error}");
+            open_portal_attempt(cursor, None, PersistMode::DoNot).await?
+        }
+    };
+    if let Some(token) = token {
+        save_portal_token(&token);
+    }
+    Ok((node_id, fd))
 }
 
 struct CaptureData {
@@ -84,6 +146,10 @@ struct CaptureData {
     format: spa_video_info_raw,
     pool: Option<BufferPool>,
     failed: bool,
+    dmabuf_checked: bool,
+    dmabuf_device: Option<wgpu::Device>,
+    dmabuf_import_failed: bool,
+    held_dmabufs: VecDeque<*mut pw_buffer>,
     on_frame: Box<dyn Fn(PixelBuffer) + Send>,
 }
 
@@ -120,15 +186,31 @@ unsafe extern "C" fn param_changed(data: *mut c_void, id: u32, param: *const spa
 }
 
 unsafe extern "C" fn process(data: *mut c_void) {
+    const DMABUF_HOLD_FRAMES: usize = 2;
+
     let data = &mut *(data as *mut CaptureData);
     let buffer = pw_stream_dequeue_buffer(data.stream);
     if buffer.is_null() {
         return;
     }
+    let mut imported_dmabuf = false;
     if let Some(frame) = convert_buffer(data, buffer) {
+        imported_dmabuf = frame.gpu_texture().is_some();
         (data.on_frame)(frame);
     }
-    pw_stream_queue_buffer(data.stream, buffer);
+    if imported_dmabuf {
+        // El compositor puede seguir muestreando la textura importada durante el
+        // render en vuelo. Retenemos dos rotaciones de buffers antes de devolver
+        // este DMA-BUF al productor; sin GPU el camino nunca entra aquí.
+        data.held_dmabufs.push_back(buffer);
+        if data.held_dmabufs.len() > DMABUF_HOLD_FRAMES {
+            if let Some(old) = data.held_dmabufs.pop_front() {
+                pw_stream_queue_buffer(data.stream, old);
+            }
+        }
+    } else {
+        pw_stream_queue_buffer(data.stream, buffer);
+    }
 }
 
 unsafe fn loop_iterate(loop_: *mut pw_loop, timeout: i32) {
@@ -153,6 +235,8 @@ unsafe fn loop_iterate(loop_: *mut pw_loop, timeout: i32) {
 }
 
 fn make_properties() -> *mut pw_properties {
+    // SAFETY: todos los pares son cadenas NUL estáticas y la lista termina en un
+    // puntero nulo, como exige la constructora variádica de PipeWire.
     unsafe {
         pw_properties_new(
             b"media.type\0".as_ptr().cast::<std::ffi::c_char>(),
@@ -239,9 +323,19 @@ fn property_id(out: &mut Vec<u8>, key: u32, value: u32) {
     out.extend_from_slice(&id_value(value));
 }
 
+fn property_choice_longs(out: &mut Vec<u8>, key: u32, values: &[i64]) {
+    push_u32(out, key);
+    push_u32(out, 0);
+    choice_header(out, SPA_CHOICE_Enum, 8, SPA_TYPE_Long, values.len());
+    for value in values {
+        out.extend_from_slice(&value.to_ne_bytes());
+    }
+    pad_pod(out);
+}
+
 /// SPA_PARAM_EnumFormat con formato, tamaño y fps negociables. El primer valor
 /// es el preferido; PipeWire/el productor fijan uno dentro de los rangos.
-fn video_enum_format_pod() -> Vec<u8> {
+fn video_enum_format_pod(dma_buf: bool) -> Vec<u8> {
     let mut body = Vec::with_capacity(256);
     push_u32(&mut body, SPA_TYPE_OBJECT_Format);
     push_u32(&mut body, SPA_PARAM_EnumFormat);
@@ -265,6 +359,12 @@ fn video_enum_format_pod() -> Vec<u8> {
             SPA_VIDEO_FORMAT_YUY2,
         ],
     );
+    if dma_buf {
+        // DRM_FORMAT_MOD_LINEAR. Es el único modificador que anunciamos hasta
+        // implementar la enumeración completa de modificadores Vulkan; si el
+        // productor no puede usarlo seguirá negociando MemFd/SHM.
+        property_choice_longs(&mut body, SPA_FORMAT_VIDEO_modifier, &[0]);
+    }
     property_choice_rectangles(&mut body, SPA_FORMAT_VIDEO_size, (1280, 720), (1, 1), (4096, 4096));
     property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_framerate, (30, 1), (0, 1), (1000, 1));
     // xdg-desktop-portal-wlr exige maxFramerate durante la intersección de
@@ -288,6 +388,8 @@ fn run_capture(stop: Arc<AtomicBool>, cursor: bool, on_frame: impl Fn(PixelBuffe
     drop(runtime);
     log::info!("Portal PipeWire: fuente node {node_id}");
 
+    // SAFETY: PipeWire se inicializa una vez por captura con argumentos nulos
+    // válidos; el mainloop creado se destruye antes de salir por todos los caminos.
     unsafe {
         pw_init(std::ptr::null_mut(), std::ptr::null_mut());
         let mainloop = pw_main_loop_new(std::ptr::null());
@@ -329,6 +431,10 @@ unsafe fn run_pipewire_loop(
         format: std::mem::zeroed(),
         pool: None,
         failed: false,
+        dmabuf_checked: false,
+        dmabuf_device: None,
+        dmabuf_import_failed: false,
+        held_dmabufs: VecDeque::new(),
         on_frame: Box::new(on_frame),
     });
     let data_ptr = data.as_mut() as *mut CaptureData as *mut c_void;
@@ -340,7 +446,7 @@ unsafe fn run_pipewire_loop(
     events.process = Some(process);
     pw_stream_add_listener(stream, &mut hook, &events, data_ptr);
 
-    let enum_format = video_enum_format_pod();
+    let enum_format = video_enum_format_pod(crate::vulkan_shared::dma_buf_supported());
     let mut params = [enum_format.as_ptr() as *const spa_pod];
     let rc = pw_stream_connect(
         stream,
@@ -360,6 +466,9 @@ unsafe fn run_pipewire_loop(
     while !stop.load(Ordering::Acquire) && !data.failed {
         loop_iterate(pw_loop, 100);
     }
+    while let Some(buffer) = data.held_dmabufs.pop_front() {
+        pw_stream_queue_buffer(stream, buffer);
+    }
     pw_stream_disconnect(stream);
     pw_stream_destroy(stream);
     pw_core_disconnect(core);
@@ -368,7 +477,31 @@ unsafe fn run_pipewire_loop(
     Ok(())
 }
 
-unsafe fn copy_data(data: *mut spa_data) -> Option<(Vec<u8>, i32)> {
+struct DataMapping {
+    ptr: *const u8,
+    len: usize,
+    mmap: Option<(*mut c_void, usize)>,
+}
+
+impl DataMapping {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: el constructor valida que `len` bytes son legibles. En MemPtr el
+        // buffer PipeWire sigue desencolado durante la conversión; en MemFd/DmaBuf
+        // el mmap vive en el guardián hasta terminar la lectura.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for DataMapping {
+    fn drop(&mut self) {
+        if let Some((mapped, length)) = self.mmap.take() {
+            // SAFETY: `mapped,length` proceden del mmap guardado y se liberan una vez.
+            unsafe { libc::munmap(mapped, length) };
+        }
+    }
+}
+
+unsafe fn map_data(data: *mut spa_data) -> Option<(DataMapping, i32)> {
     if data.is_null() || (*data).chunk.is_null() {
         return None;
     }
@@ -387,8 +520,15 @@ unsafe fn copy_data(data: *mut spa_data) -> Option<(Vec<u8>, i32)> {
             if end > maxsize {
                 return None;
             }
-            let memory = std::slice::from_raw_parts((*data).data as *const u8, maxsize);
-            Some((memory[offset..end].to_vec(), stride))
+            let base = (*data).data as *const u8;
+            Some((
+                DataMapping {
+                    ptr: base.add(offset),
+                    len: size,
+                    mmap: None,
+                },
+                stride,
+            ))
         }
         SPA_DATA_MemFd | SPA_DATA_DmaBuf => {
             let fd = (*data).fd as i32;
@@ -416,12 +556,105 @@ unsafe fn copy_data(data: *mut spa_data) -> Option<(Vec<u8>, i32)> {
             if mapped == libc::MAP_FAILED {
                 return None;
             }
-            let bytes = std::slice::from_raw_parts((mapped as *const u8).add(delta), size).to_vec();
-            libc::munmap(mapped, length);
-            Some((bytes, stride))
+            Some((
+                DataMapping {
+                    ptr: (mapped as *const u8).add(delta),
+                    len: size,
+                    mmap: Some((mapped, length)),
+                },
+                stride,
+            ))
         }
         other => {
             log::debug!("PipeWire: tipo de buffer no soportado para copia CPU: {other}");
+            None
+        }
+    }
+}
+
+unsafe fn copy_data(data: *mut spa_data) -> Option<(Vec<u8>, i32)> {
+    let (mapping, stride) = map_data(data)?;
+    Some((mapping.as_slice().to_vec(), stride))
+}
+
+
+fn duplicate_fd(fd: i32) -> Option<OwnedFd> {
+    // SAFETY: fcntl sólo duplica el descriptor. Comprobamos el resultado antes de
+    // envolverlo en OwnedFd, que ahora posee exactamente esa copia.
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicated < 0 {
+        return None;
+    }
+    // SAFETY: `duplicated` es un fd nuevo y válido cuya propiedad transferimos.
+    Some(unsafe { OwnedFd::from_raw_fd(duplicated) })
+}
+
+fn dmabuf_device(data: &mut CaptureData) -> Option<wgpu::Device> {
+    if data.dmabuf_import_failed {
+        return None;
+    }
+    if !data.dmabuf_checked {
+        data.dmabuf_checked = true;
+        data.dmabuf_device = crate::vulkan_shared::shared()
+            .ok()
+            .filter(|shared| {
+                shared
+                    .device
+                    .features()
+                    .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+            })
+            .map(|shared| shared.device.clone());
+    }
+    data.dmabuf_device.clone()
+}
+
+unsafe fn import_dmabuf_frame(
+    user_data: &mut CaptureData,
+    spa_buffer: &spa_buffer,
+    width: u32,
+    height: u32,
+    format: spa_video_format,
+) -> Option<PixelBuffer> {
+    if user_data.dmabuf_import_failed || spa_buffer.n_datas != 1 || spa_buffer.datas.is_null() {
+        return None;
+    }
+    let packed = match format {
+        SPA_VIDEO_FORMAT_BGRx | SPA_VIDEO_FORMAT_BGRA => crate::dmabuf::DmaBufPackedFormat::Bgra,
+        SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA => crate::dmabuf::DmaBufPackedFormat::Rgba,
+        _ => return None,
+    };
+    // SAFETY: el buffer PipeWire está desencolado y `n_datas == 1`; leemos sólo
+    // la metadata del primer plano mientras sigue bajo control del stream.
+    let data = unsafe { &*spa_buffer.datas };
+    if data.type_ != SPA_DATA_DmaBuf || data.fd < 0 || data.chunk.is_null() {
+        return None;
+    }
+    // SAFETY: `chunk` no es nulo y pertenece a esta metadata PipeWire.
+    let chunk = unsafe { &*data.chunk };
+    if chunk.stride <= 0 || chunk.size == 0 {
+        return None;
+    }
+    let device = dmabuf_device(user_data)?;
+    let fd = duplicate_fd(data.fd as i32)?;
+    let offset = data.mapoffset as u64 + chunk.offset as u64;
+    match crate::dmabuf::import_packed_texture(
+        &device,
+        fd,
+        width,
+        height,
+        packed,
+        user_data.format.modifier as u64,
+        chunk.stride as u64,
+        offset,
+    ) {
+        Ok(texture) => {
+            let frame = PixelBuffer::from_gpu_bgra_texture(width, height, ColorMatrix::Bt601, texture)?;
+            log::info!("PipeWire: DMA-BUF importado en Vulkan sin copia CPU");
+            Some(frame)
+        }
+        Err(error) => {
+            user_data.dmabuf_import_failed = true;
+            log::warn!("PipeWire: DMA-BUF Vulkan no disponible, se usa copia CPU: {error}");
             None
         }
     }
@@ -435,14 +668,26 @@ unsafe fn convert_buffer(user_data: &mut CaptureData, buffer: *mut pw_buffer) ->
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
         return None;
     }
-    if user_data.pool.is_none() {
-        user_data.pool = BufferPool::new(width, height, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601);
-    }
-    let pool = user_data.pool.as_ref()?;
     let format = user_data.format.format;
     let spa_buffer = &*(*buffer).buffer;
     if spa_buffer.n_datas == 0 || spa_buffer.datas.is_null() {
         return None;
+    }
+    if let Some(frame) = import_dmabuf_frame(user_data, spa_buffer, width, height, format) {
+        return Some(frame);
+    }
+    if user_data.pool.is_none() {
+        user_data.pool = BufferPool::new(width, height, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601);
+    }
+    let pool = user_data.pool.as_ref()?;
+    if spa_buffer.n_datas == 1
+        && matches!(
+            format,
+            SPA_VIDEO_FORMAT_BGRx | SPA_VIDEO_FORMAT_BGRA | SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA
+        )
+        && let Some((mapping, stride)) = map_data(spa_buffer.datas)
+    {
+        return convert_packed_rgba_slice(mapping.as_slice(), stride, width, height, pool, format);
     }
     let mut planes = Vec::new();
     for index in 0..spa_buffer.n_datas as isize {
@@ -460,7 +705,7 @@ unsafe fn convert_buffer(user_data: &mut CaptureData, buffer: *mut pw_buffer) ->
 }
 
 fn write_rows(dst: &mut [u8], dst_stride: usize, src: &[u8], src_stride: usize, bytes: usize, rows: usize) {
-    if src_stride <= 0 {
+    if src_stride == 0 {
         return;
     }
     let src_stride = src_stride as usize;
@@ -551,48 +796,54 @@ fn convert_yuy2(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &Buffe
     Some(out.into_shared())
 }
 
+fn bt601_y(r: u8, g: u8, b: u8) -> u8 {
+    (((66 * r as u32 + 129 * g as u32 + 25 * b as u32 + 128) >> 8) + 16) as u8
+}
+
+fn bt601_cb(r: u8, g: u8, b: u8) -> u8 {
+    let value = (-152 * r as i32 - 298 * g as i32 + 450 * b as i32 + 512) >> 10;
+    (value + 128).clamp(16, 240) as u8
+}
+
+fn bt601_cr(r: u8, g: u8, b: u8) -> u8 {
+    let value = (450 * r as i32 - 377 * g as i32 - 73 * b as i32 + 512) >> 10;
+    (value + 128).clamp(16, 240) as u8
+}
+
 fn convert_packed_rgba(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &BufferPool, format: spa_video_format) -> Option<PixelBuffer> {
     let (src, stride) = planes.first()?;
+    convert_packed_rgba_slice(src, *stride, width, height, pool, format)
+}
+
+fn convert_packed_rgba_slice(src: &[u8], stride: i32, width: u32, height: u32, pool: &BufferPool, format: spa_video_format) -> Option<PixelBuffer> {
     let (w, h) = (width as usize, height as usize);
-    let stride = (*stride).max((w * 4) as i32) as usize;
+    let stride = stride.max((w * 4) as i32) as usize;
     // Nombres SPA en orden de bytes en memoria para los formatos little-endian habituales.
-    let swap_rb = matches!(format, SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA);
+    let rgb_order = matches!(format, SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA);
     let mut out = pool.next_mut()?;
     {
         let mut lock = out.lock()?;
-        {
-            let y_plane = lock.plane_mut(0)?;
-            for y in 0..h {
-                let start = y * stride;
-                if start + w * 4 > src.len() { break; }
-                let row = &src[start..start + w * 4];
-                let dst = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + w];
-                for x in 0..w {
-                    let (c0, c2) = (row[x * 4] as f32, row[x * 4 + 2] as f32);
-                    let (r, b) = if swap_rb { (c0, c2) } else { (c2, c0) };
-                    let g = row[x * 4 + 1] as f32;
-                    dst[x] = (16.0 + (0.299 * r + 0.587 * g + 0.114 * b) * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8;
-                }
-            }
-        }
-        {
-            let uv_plane = lock.plane_mut(1)?;
-            for cy in 0..h / 2 {
-                let y = cy * 2;
-                let start = y * stride;
-                if start + w * 4 > src.len() { break; }
-                let row = &src[start..start + w * 4];
-                let dst = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + w];
-                for cx in 0..w / 2 {
-                    let x = cx * 2;
-                    let (c0, c2) = (row[x * 4] as f32, row[x * 4 + 2] as f32);
-                    let (r, b) = if swap_rb { (c0, c2) } else { (c2, c0) };
-                    let g = row[x * 4 + 1] as f32;
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                    let cb = (b - luma) / 1.772 * 224.0 / 255.0;
-                    let cr = (r - luma) / 1.402 * 224.0 / 255.0;
-                    dst[cx * 2] = (128.0 + cb).round().clamp(16.0, 240.0) as u8;
-                    dst[cx * 2 + 1] = (128.0 + cr).round().clamp(16.0, 240.0) as u8;
+        let (y_plane, uv_plane) = lock.two_planes_mut()?;
+        for y in 0..h {
+            let start = y * stride;
+            if start + w * 4 > src.len() { break; }
+            let row = &src[start..start + w * 4];
+            let dst_y = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + w];
+            let write_uv = y % 2 == 0;
+            let cy = y / 2;
+            for x in 0..w {
+                let px = &row[x * 4..x * 4 + 4];
+                let (r, g, b) = if rgb_order {
+                    (px[0], px[1], px[2])
+                } else {
+                    (px[2], px[1], px[0])
+                };
+                dst_y[x] = bt601_y(r, g, b);
+                if write_uv && x % 2 == 0 {
+                    let cx = x / 2;
+                    let dst_uv = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + w];
+                    dst_uv[cx * 2] = bt601_cb(r, g, b);
+                    dst_uv[cx * 2 + 1] = bt601_cr(r, g, b);
                 }
             }
         }
@@ -607,11 +858,35 @@ mod tests {
 
     #[test]
     fn enum_format_pod_is_aligned_and_has_object_header() {
-        let pod = video_enum_format_pod();
+        let pod = video_enum_format_pod(false);
         assert_eq!(pod.len() % 8, 0);
         assert_eq!(u32::from_ne_bytes(pod[0..4].try_into().unwrap()) as usize + 8, pod.len());
         assert_eq!(u32::from_ne_bytes(pod[4..8].try_into().unwrap()), SPA_TYPE_Object);
         assert_eq!(u32::from_ne_bytes(pod[8..12].try_into().unwrap()), SPA_TYPE_OBJECT_Format);
         assert_eq!(u32::from_ne_bytes(pod[12..16].try_into().unwrap()), SPA_PARAM_EnumFormat);
+    }
+
+    #[test]
+    fn dmabuf_enum_format_adds_linear_modifier() {
+        let without = video_enum_format_pod(false);
+        let with = video_enum_format_pod(true);
+        assert!(with.len() > without.len());
+        assert_eq!(with.len() % 8, 0);
+        let key = SPA_FORMAT_VIDEO_modifier.to_ne_bytes();
+        assert!(with.windows(key.len()).any(|window| window == key));
+    }
+
+    #[test]
+    fn packed_bgra_conversion_writes_bt601_nv12() {
+        let pool = BufferPool::new(2, 2, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601).unwrap();
+        // Un píxel rojo puro en memoria B,G,R,X.
+        let src = vec![0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0];
+        let frame = convert_packed_rgba_slice(&src, 8, 2, 2, &pool, SPA_VIDEO_FORMAT_BGRA).unwrap();
+        let lock = frame.lock_read().unwrap();
+        let y = lock.plane(0).unwrap();
+        let uv = lock.plane(1).unwrap();
+        assert!((81..=83).contains(&y.row(0, 2)[0]));
+        assert!((89..=91).contains(&uv.row(0, 2)[0]));
+        assert!((239..=241).contains(&uv.row(0, 2)[1]));
     }
 }

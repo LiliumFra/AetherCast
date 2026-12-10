@@ -47,7 +47,7 @@ impl VideoPlayer {
         let (path, stop, ctl) = (path.to_string(), cancelled.clone(), control.clone());
         let player = std::thread::Builder::new()
             .name("midulive-video-linux".into())
-            .spawn(move || play(&path, &slot, &ctl, &stop, &active))
+            .spawn(move || play(&path, &slot, &ctl, &stop, active))
             .map_err(|error| log::warn!("No se pudo arrancar el hilo de vídeo Linux: {error}"))
             .ok();
         Self { cancelled, control, player }
@@ -152,6 +152,9 @@ impl Drop for Pass {
     fn drop(&mut self) {
         for child in &mut self.children {
             let _ = child.kill();
+            // Un SIGKILL no se entrega mientras el proceso está SIGSTOP; reanudarlo
+            // antes de wait evita colgar el cierre de una fuente oculta.
+            platform::process::set_process_suspended(child.id(), false);
         }
         for child in &mut self.children {
             let _ = child.wait();
@@ -255,7 +258,7 @@ fn spawn_audio_reader(
         .map_err(|error| format!("no se pudo crear el lector de audio ffmpeg: {error}"))
 }
 
-fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &AtomicBool, active: &AtomicBool) {
+fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &AtomicBool, active: Arc<AtomicBool>) {
     if path.is_empty() {
         return;
     }
@@ -293,9 +296,10 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
             if probe.has_audio { " con audio" } else { "" }
         );
         let started = Instant::now() + Duration::from_millis(100);
-        let audio_done = start_audio_pacer(pass.audio_rx.take(), started, control);
+        let audio_done = start_audio_pacer(pass.audio_rx.take(), started, control, active.clone());
         if let Some(video_rx) = pass.video_rx.take() {
-            run_video(video_rx, &probe, started, slot, active, cancelled);
+            let pids = pass.children.iter().map(|child| child.id()).collect::<Vec<_>>();
+            run_video(video_rx, &probe, started, slot, &active, cancelled, &pids);
         }
         control.audio.clear();
         drop(pass);
@@ -317,6 +321,7 @@ fn start_audio_pacer(
     rx: Option<Receiver<Vec<f32>>>,
     started: Instant,
     control: &VideoControl,
+    active: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let rx = rx?;
     let audio = control.audio.clone();
@@ -325,8 +330,32 @@ fn start_audio_pacer(
         .spawn(move || {
             let step = Duration::from_secs_f64(AUDIO_CHUNK_FRAMES as f64 / AUDIO_RATE as f64);
             let mut index = 0u64;
+            let mut started = started;
+            let mut suspended_at = None;
             loop {
-                let Ok(samples) = rx.recv() else { break };
+                if !active.load(Ordering::Relaxed) {
+                    if suspended_at.is_none() {
+                        suspended_at = Some(Instant::now());
+                    }
+                    // Vaciar la cola mientras el proceso se detiene permite detectar
+                    // también el fin del archivo o su cierre durante la pausa.
+                    match rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(_) => index += 1,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    continue;
+                }
+                if let Some(at) = suspended_at.take() {
+                    // El proceso ffmpeg queda SIGSTOP mientras la fuente está oculta;
+                    // desplazar el reloj evita una ráfaga de audio/video atrasado al volver.
+                    started += at.elapsed();
+                }
+                let samples = match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(samples) => samples,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 let at = started + step.mul_f64(index as f64);
                 if let Some(wait) = at.checked_duration_since(Instant::now()) {
                     std::thread::sleep(wait.min(step));
@@ -338,6 +367,7 @@ fn start_audio_pacer(
         .ok()
 }
 
+
 fn run_video(
     video_rx: Receiver<Vec<u8>>,
     probe: &Probe,
@@ -345,6 +375,7 @@ fn run_video(
     slot: &FrameSlot,
     active: &AtomicBool,
     cancelled: &AtomicBool,
+    pids: &[u32],
 ) {
     let Some(pool) = BufferPool::new(
         probe.width,
@@ -356,7 +387,26 @@ fn run_video(
     };
     let step = Duration::from_secs_f64(1.0 / probe.fps as f64);
     let mut index = 0u64;
+    let mut suspended = false;
+    let mut suspended_at = None;
+    let mut started = started;
     while !cancelled.load(Ordering::Relaxed) {
+        let is_active = active.load(Ordering::Relaxed);
+        if is_active == suspended {
+            suspended = !is_active;
+            if suspended {
+                suspended_at = Some(Instant::now());
+            } else if let Some(at) = suspended_at.take() {
+                started += at.elapsed();
+            }
+            for pid in pids {
+                platform::process::set_process_suspended(*pid, suspended);
+            }
+        }
+        if suspended {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         let frame = match video_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(frame) => frame,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -366,12 +416,16 @@ fn run_video(
         if let Some(wait) = at.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait.min(Duration::from_millis(100)));
         }
-        if active.load(Ordering::Relaxed)
-            && let Some(frame) = write_nv12(&pool, &frame, probe.width as usize, probe.height as usize)
+        if let Some(frame) = write_nv12(&pool, &frame, probe.width as usize, probe.height as usize)
         {
             slot.publish(frame);
         }
         index += 1;
+    }
+    if suspended {
+        for pid in pids {
+            platform::process::set_process_suspended(*pid, false);
+        }
     }
     // Si el vídeo termina antes que la duración declarada (audio más largo),
     // conserva el último fotograma hasta completar la pasada.

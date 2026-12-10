@@ -62,6 +62,17 @@ pub fn phys_footprint() -> Option<u64> {
     Some(kb * 1024)
 }
 
+
+/// Suspende o reanuda un proceso hijo controlado por la aplicación. Se usa para
+/// que fuentes ocultas no sigan decodificando en procesos auxiliares.
+pub fn set_process_suspended(pid: u32, suspended: bool) -> bool {
+    let signal = if suspended { libc::SIGSTOP } else { libc::SIGCONT };
+    // SAFETY: kill no accede a memoria del proceso llamador; el pid procede de un
+    // hijo creado por la aplicación y un proceso ya terminado sólo produce ESRCH.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    rc == 0
+}
+
 fn cpu_model() -> Option<String> {
     let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
     info.lines().find_map(|line| line.split_once(':').filter(|(k, _)| k.trim() == "model name").map(|(_, v)| v.trim().to_string()))

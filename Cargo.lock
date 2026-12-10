@@ -4771,6 +4771,7 @@ dependencies = [
  "v4l",
  "webkit2gtk",
  "wgpu",
+ "wgpu-hal",
  "x11rb",
 ]
 

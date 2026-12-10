@@ -327,6 +327,10 @@ impl VideoEncoder {
 
     pub fn set_bitrate(&self, kbps: u32) -> bool {
         let kbps = kbps.clamp(100, 500_000);
+        // Recrear Vulkan Video con frames en vuelo perdería sus paquetes y podía
+        // soltar recursos antes de que el hardware terminara. Primero se drenan
+        // y se emiten con su PTS original; después se cambia la tasa.
+        self.flush();
         if self.encoder.lock().set_bitrate(kbps) {
             self.bitrate_kbps.store(kbps, Ordering::Relaxed);
             true

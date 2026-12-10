@@ -77,6 +77,18 @@ pub fn shutdown() {
     }
 }
 
+/// Indica si el dispositivo compartido puede importar DMA-BUF con modificador DRM.
+pub fn dma_buf_supported() -> bool {
+    shared()
+        .map(|shared| {
+            shared
+                .device
+                .features()
+                .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+        })
+        .unwrap_or(false)
+}
+
 fn create() -> Result<Arc<VulkanShared>, String> {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::VULKAN;
@@ -116,10 +128,17 @@ fn create() -> Result<Arc<VulkanShared>, String> {
         .using_resolution(adapter.limits())
         .using_alignment(adapter.limits());
     let video_requested = video_encode_h264 || video_encode_h265;
+    let mut required_features = wgpu::Features::empty();
+    if adapter
+        .features()
+        .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+    {
+        required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+    }
     let device_result = if video_requested {
         adapter
             .request_device_with_video_support(&VideoDeviceDescriptor {
-                wgpu_features: wgpu::Features::empty(),
+                wgpu_features: required_features,
                 wgpu_experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 wgpu_limits: required_limits.clone(),
             })
@@ -127,7 +146,7 @@ fn create() -> Result<Arc<VulkanShared>, String> {
     } else {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("midulive-vulkan-shared"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: required_limits.clone(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,

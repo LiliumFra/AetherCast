@@ -62,6 +62,8 @@ pub mod ci;
 #[path = "cv_linux.rs"]
 pub mod cv;
 #[cfg(target_os = "linux")]
+pub mod dmabuf;
+#[cfg(target_os = "linux")]
 #[path = "h264_linux.rs"]
 pub mod h264;
 #[cfg(target_os = "linux")]

@@ -168,6 +168,9 @@ impl VulkanVideoEncoder {
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        if self.flush().is_err() {
+            return false;
+        }
         let Ok(encoder) = create_encoder(
             &self.shared,
             self.codec,
@@ -184,6 +187,10 @@ impl VulkanVideoEncoder {
         };
         self.encoder = encoder;
         self.bitrate_kbps = kbps;
+        self.frame_index = 0;
+        self.next_output_index = 0;
+        self.input_pts.clear();
+        self.pending.clear();
         self.config_sent = false;
         true
     }

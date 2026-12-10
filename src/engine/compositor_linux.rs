@@ -635,14 +635,14 @@ impl Compositor {
     }
 }
 
-struct PreparedMask {
-    data: Vec<u8>,
+struct PreparedMask<'a> {
+    data: &'a [u8],
     width: u32,
     height: u32,
     stride: usize,
 }
 
-impl PreparedMask {
+impl PreparedMask<'_> {
     fn as_vulkan(&self) -> platform::vulkan_compositor::MaskPlane<'_> {
         platform::vulkan_compositor::MaskPlane {
             data: &self.data,
@@ -653,20 +653,20 @@ impl PreparedMask {
     }
 }
 
-enum PreparedContent {
+enum PreparedContent<'a> {
     Color(u32),
     GpuBgra {
         texture: wgpu::Texture,
     },
     Bgra {
-        data: Vec<u8>,
+        data: &'a [u8],
         width: u32,
         height: u32,
         stride: usize,
     },
     Nv12 {
-        y: Vec<u8>,
-        uv: Vec<u8>,
+        y: &'a [u8],
+        uv: &'a [u8],
         width: u32,
         height: u32,
         y_stride: usize,
@@ -676,7 +676,7 @@ enum PreparedContent {
     },
 }
 
-impl PreparedContent {
+impl PreparedContent<'_> {
     fn as_vulkan(&self) -> platform::vulkan_compositor::VulkanLayerContent<'_> {
         use platform::vulkan_compositor::{BgraPlane, Nv12Planes, VulkanLayerContent};
         match self {
@@ -716,31 +716,16 @@ impl PreparedContent {
     }
 }
 
-fn align_copy_plane_rows(
-    data: &[u8],
-    stride: usize,
-    row_bytes: usize,
-    rows: usize,
-) -> Option<(Vec<u8>, usize)> {
-    if stride < row_bytes
-        || data.len()
-            < stride
+fn plane_bounds(data: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Option<()> {
+    (stride >= row_bytes
+        && data.len()
+            >= stride
                 .checked_mul(rows.checked_sub(1)?)?
-                .checked_add(row_bytes)?
-    {
-        return None;
-    }
-    let aligned_stride = row_bytes.div_ceil(256).checked_mul(256)?;
-    let mut out = vec![0u8; aligned_stride.checked_mul(rows)?];
-    for y in 0..rows {
-        let src = y * stride;
-        let dst = y * aligned_stride;
-        out[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
-    }
-    Some((out, aligned_stride))
+                .checked_add(row_bytes)?)
+    .then_some(())
 }
 
-fn prepare_mask(mask: &PixelBuffer) -> Option<PreparedMask> {
+fn prepare_mask<'a>(mask: &'a PixelBuffer) -> Option<PreparedMask<'a>> {
     if mask.pixel_format() != PIXEL_FORMAT_R8 {
         return None;
     }
@@ -748,16 +733,16 @@ fn prepare_mask(mask: &PixelBuffer) -> Option<PreparedMask> {
     let plane = lock.plane(0)?;
     let width = mask.width();
     let height = mask.height();
-    let (data, stride) = align_copy_plane_rows(plane.data, plane.stride, width, height)?;
+    plane_bounds(plane.data, plane.stride, width, height)?;
     Some(PreparedMask {
-        data,
+        data: plane.data,
         width: width as u32,
         height: height as u32,
-        stride,
+        stride: plane.stride,
     })
 }
 
-fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
+fn prepare_content<'a>(content: &'a LayerContent) -> Option<PreparedContent<'a>> {
     match content {
         LayerContent::Color(rgb) => Some(PreparedContent::Color(*rgb)),
         LayerContent::Frame(frame) if frame.gpu_texture().is_some() => frame
@@ -769,13 +754,12 @@ fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
             let plane = lock.plane(0)?;
             let width = frame.width();
             let height = frame.height();
-            let (data, stride) =
-                align_copy_plane_rows(plane.data, plane.stride, width.checked_mul(4)?, height)?;
+            plane_bounds(plane.data, plane.stride, width.checked_mul(4)?, height)?;
             Some(PreparedContent::Bgra {
-                data,
+                data: plane.data,
                 width: width as u32,
                 height: height as u32,
-                stride,
+                stride: plane.stride,
             })
         }
         LayerContent::Frame(frame) if frame.is_planar() => {
@@ -785,17 +769,16 @@ fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
             let width = frame.width();
             let height = frame.height();
             let chroma_height = height.div_ceil(2);
-            let (y, y_stride) = align_copy_plane_rows(y_plane.data, y_plane.stride, width, height)?;
+            plane_bounds(y_plane.data, y_plane.stride, width, height)?;
             let uv_width = width.div_ceil(2) * 2;
-            let (uv, uv_stride) =
-                align_copy_plane_rows(uv_plane.data, uv_plane.stride, uv_width, chroma_height)?;
+            plane_bounds(uv_plane.data, uv_plane.stride, uv_width, chroma_height)?;
             Some(PreparedContent::Nv12 {
-                y,
-                uv,
+                y: y_plane.data,
+                uv: uv_plane.data,
                 width: width as u32,
                 height: height as u32,
-                y_stride,
-                uv_stride,
+                y_stride: y_plane.stride,
+                uv_stride: uv_plane.stride,
                 video_range: frame.pixel_format() == PIXEL_FORMAT_NV12_VIDEO_RANGE,
                 bt601: frame.is_bt601(),
             })
