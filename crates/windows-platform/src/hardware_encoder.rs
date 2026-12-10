@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Explicit hardware H264 MFT, driven by asynchronous Media Foundation events.
-//! CPU NV12 input; no fallback to a software transform.
+//! CPU NV12 or same-device DXGI surface input; no software fallback.
 use std::{mem::ManuallyDrop,time::{Duration,Instant}};
 use windows::core::{Error,Interface,Result,GUID};
 use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device,ID3D11Texture2D,ID3D11Multithread};
+use crate::gpu_video::Nv12Surface;
 use crate::{codec_probe::hardware_activations,recording::{MediaRuntime,VideoSettings,media_type,create_sample,BufferLock}};
 
 struct Activation(IMFActivate);
@@ -18,6 +20,8 @@ pub struct HardwarePacket{pub time_100ns:i64,pub annex_b:Vec<u8>}
 pub struct HardwareEncoder{
     events:IMFMediaEventGenerator,transform:IMFTransform,_activation:Activation,
     settings:VideoSettings,index:u64,credits:u32,failed:bool,
+    _manager:Option<IMFDXGIDeviceManager>,
+    device:Option<ID3D11Device>,
     pub clsid:GUID,
     _runtime:MediaRuntime,
 }
@@ -25,19 +29,44 @@ impl HardwareEncoder{
     /// Select an exact registered H264 CLSID. Reject unsupported configuration,
     /// async model or nonzero stream IDs; never silently choose another encoder.
     pub fn open(clsid:GUID,settings:VideoSettings)->Result<Self>{
+        Self::open_inner(clsid,settings,None)
+    }
+    /// Require D3D11-aware input on the same native device as the surface.
+    /// The caller must supply a fresh surface per frame; no CPU readback.
+    pub fn open_for_surface(clsid:GUID,settings:VideoSettings,surface:&Nv12Surface)->Result<Self>{
+        if surface.dimensions()!=(settings.width,settings.height){return Err(Error::from_hresult(E_INVALIDARG))}
+        // SAFETY: live texture returns an owned device reference.
+        let device=unsafe{surface.texture.GetDevice()?};
+        Self::open_inner(clsid,settings,Some(device))
+    }
+    fn open_inner(clsid:GUID,settings:VideoSettings,device:Option<ID3D11Device>)->Result<Self>{
         settings.frame_bytes()?;
         let runtime=MediaRuntime::new()?;
-        let selected=hardware_activations(crate::codec_probe::Codec::H264)?.into_iter().find(|a|{
+        let mut matches=hardware_activations(crate::codec_probe::Codec::H264)?.into_iter().filter(|a|{
             // SAFETY: owned activation and valid attribute key.
             unsafe{a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute)}.ok()==Some(clsid)
-        }).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        });
+        let selected=matches.next().ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        if matches.next().is_some(){return Err(Error::from_hresult(E_INVALIDARG))}
         let activation=Activation(selected);
         // SAFETY: MF/COM initialized; all objects are owned, stream types checked.
-        let (transform,events)=unsafe{
+        let (transform,events,manager)=unsafe{
             let t:IMFTransform=activation.0.ActivateObject()?;
             let attrs=t.GetAttributes()?;
             if attrs.GetUINT32(&MF_TRANSFORM_ASYNC)?==0{return Err(Error::from_hresult(E_FAIL))}
             attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK,1)?;
+            let manager=if let Some(device)=device.as_ref(){
+                if attrs.GetUINT32(&MF_SA_D3D11_AWARE)?==0{return Err(Error::from_hresult(E_FAIL))}
+                let mt:ID3D11Multithread=device.cast()?;
+                mt.SetMultithreadProtected(true);
+                let mut token=0;
+                let mut manager=None;
+                MFCreateDXGIDeviceManager(&mut token,&mut manager)?;
+                let manager=manager.ok_or_else(||Error::from_hresult(E_POINTER))?;
+                manager.ResetDevice(device,token)?;
+                t.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,manager.as_raw() as usize)?;
+                Some(manager)
+            }else{None};
             let (mut inputs,mut outputs)=(0,0);
             t.GetStreamCount(&mut inputs,&mut outputs)?;
             if inputs!=1||outputs!=1{return Err(Error::from_hresult(E_INVALIDARG))}
@@ -54,9 +83,9 @@ impl HardwareEncoder{
             let events:IMFMediaEventGenerator=t.cast()?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
-            (t,events)
+            (t,events,manager)
         };
-        Ok(Self{events,transform,_activation:activation,settings,index:0,credits:0,failed:false,clsid,_runtime:runtime})
+        Ok(Self{events,transform,_activation:activation,settings,index:0,credits:0,failed:false,_manager:manager,device,clsid,_runtime:runtime})
     }
     fn event(&self,deadline:Instant)->Result<u32>{
         loop{
@@ -104,12 +133,37 @@ impl HardwareEncoder{
     /// Wait for input credit; collect preceding output events, then submit one
     /// frame. The event wait is bounded; driver calls themselves may block.
     pub fn encode(&mut self,nv12:&[u8])->Result<Vec<HardwarePacket>>{
-        if self.failed||nv12.len()!=self.settings.frame_bytes()? as usize{return Err(Error::from_hresult(E_INVALIDARG))}
-        let result=self.encode_inner(nv12);
+        if self.failed||self.device.is_some()||nv12.len()!=self.settings.frame_bytes()? as usize{return Err(Error::from_hresult(E_INVALIDARG))}
+        let start=self.settings.boundary(self.index)?;
+        let next=self.index.checked_add(1).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let sample=create_sample(nv12,start,self.settings.boundary(next)?-start)?;
+        self.submit(sample)
+    }
+    pub fn encode_surface(&mut self,surface:&Nv12Surface)->Result<Vec<HardwarePacket>>{
+        if self.failed||surface.dimensions()!=(self.settings.width,self.settings.height){return Err(Error::from_hresult(E_INVALIDARG))}
+        let device=self.device.as_ref().ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        // SAFETY: owned source and device manager, no CPU mapping. Media
+        // buffer retains the texture until the transform releases the sample.
+        let sample=unsafe{
+            if surface.texture.GetDevice()?!=device.clone(){return Err(Error::from_hresult(E_INVALIDARG))}
+            let buffer=MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID,&surface.texture,0,false)?;
+            buffer.SetCurrentLength(self.settings.frame_bytes()?)?;
+            let sample=MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            let start=self.settings.boundary(self.index)?;
+            let next=self.index.checked_add(1).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration(self.settings.boundary(next)?-start)?;
+            sample
+        };
+        self.submit(sample)
+    }
+    fn submit(&mut self,sample:IMFSample)->Result<Vec<HardwarePacket>>{
+        let result=self.encode_inner(sample);
         if result.is_err(){self.failed=true}
         result
     }
-    fn encode_inner(&mut self,nv12:&[u8])->Result<Vec<HardwarePacket>>{
+    fn encode_inner(&mut self,sample:IMFSample)->Result<Vec<HardwarePacket>>{
         let deadline=Instant::now()+Duration::from_secs(3);
         let mut out=Vec::new();
         while self.credits==0{
@@ -121,8 +175,6 @@ impl HardwareEncoder{
             }
         }
         let next=self.index.checked_add(1).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
-        let start=self.settings.boundary(self.index)?;
-        let sample=create_sample(nv12,start,self.settings.boundary(next)?-start)?;
         // SAFETY: one NeedInput credit has been received for this stream.
         unsafe{self.transform.ProcessInput(0,&sample,0)?;}
         self.credits-=1;self.index=next;
