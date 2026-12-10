@@ -4,7 +4,7 @@ use windows::core::{Error,Interface,Result,factory};
 use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER,HWND};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame,Direct3D11CaptureFramePool,GraphicsCaptureItem,GraphicsCaptureSession};
 use windows::Graphics::DirectX::{DirectXPixelFormat,Direct3D11::IDirect3DDevice};
-use windows::Win32::Graphics::{Direct3D11::{ID3D11DeviceContext,ID3D11Texture2D,D3D11_TEXTURE2D_DESC},Dxgi::{IDXGIDevice,Common::DXGI_FORMAT_B8G8R8A8_UNORM}};
+use windows::Win32::Graphics::{Direct3D11::{ID3D11DeviceContext,ID3D11Texture2D,D3D11_TEXTURE2D_DESC,D3D11_BOX},Dxgi::{IDXGIDevice,Common::DXGI_FORMAT_B8G8R8A8_UNORM}};
 use windows::Win32::System::WinRT::{Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice,IDirect3DDxgiInterfaceAccess},Graphics::Capture::IGraphicsCaptureItemInterop};
 use crate::{audio::Apartment,graphics::{GraphicsDevice,BgraTexture},windows_list::{WindowInfo,windows}};
 
@@ -86,13 +86,17 @@ impl WindowCapture{
         let mut desc=D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid descriptor output and owned source.
         unsafe{source.GetDesc(&mut desc)};
-        if desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||desc.Width!=size.Width as u32||desc.Height!=size.Height as u32||desc.MipLevels!=1||desc.ArraySize!=1||desc.SampleDesc.Count!=1||desc.SampleDesc.Quality!=0{
+        if desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||desc.Width<size.Width as u32||desc.Height<size.Height as u32||desc.MipLevels!=1||desc.ArraySize!=1||desc.SampleDesc.Count!=1||desc.SampleDesc.Quality!=0{
             return Err(Error::from_hresult(E_INVALIDARG))
         }
-        if self.cached.is_none(){self.cached=Some(self.graphics.create_bgra_texture(desc.Width,desc.Height)?)}
+        if self.cached.is_none(){self.cached=Some(self.graphics.create_bgra_texture(size.Width as u32,size.Height as u32)?)}
         let target=self.cached.as_ref().ok_or_else(||Error::from_hresult(E_POINTER))?;
-        // SAFETY: same device, compatible texture descriptors, private context.
-        unsafe{self.context.CopyResource(&target.texture,&source);self.graphics.device.GetDeviceRemovedReason()?;}
+        // Copy only the valid content rectangle. The underlying pool texture
+        // may be larger and contain undefined pixels outside ContentSize.
+        let region=D3D11_BOX{left:0,top:0,front:0,right:size.Width as u32,bottom:size.Height as u32,back:1};
+        // SAFETY: validated same-device compatible textures; source rectangle
+        // fits both resources and subresource zero is in bounds.
+        unsafe{self.context.CopySubresourceRegion(&target.texture,0,0,0,0,&source,0,Some(&region));self.graphics.device.GetDeviceRemovedReason()?;}
         drop(frame);
         Ok(Some(target))
     }
