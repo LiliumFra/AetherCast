@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Experimental local H.264/MP4 recording from tightly packed NV12 frames.
+//! Experimental H.264/AAC MP4 recording from tightly packed NV12 and PCM16.
 //! No GPU or live RTMP encoding claims: the sink writer owns the codec/muxer.
 use std::{os::windows::ffi::OsStrExt, path::Path};
 use windows::core::{Error, Result, GUID, PCWSTR};
@@ -351,6 +351,70 @@ mod tests {
             }
             assert!(eos, "reader did not reach end of stream");
             assert_eq!(count, 30, "decoded frame count");
+        }
+    }
+
+    #[test]
+    fn native_mp4_contains_h264_and_aac_streams() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aethercast-av-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("av.mp4");
+        let video = VideoSettings {width:320,height:240,fps:30,bitrate:500_000,allow_hardware:false};
+        let audio = AudioSettings {sample_rate:48_000,channels:2,bytes_per_second:16_000};
+        let mut recorder = Mp4Recorder::create_with_audio(&path,video,Some(audio)).unwrap();
+        let frame = vec![128;video.frame_bytes().unwrap() as usize];
+        // A non-silent stereo tone exercises real AAC encoding, not only metadata.
+        let mut pcm = Vec::with_capacity(1600*4);
+        assert!(recorder.write_pcm16(&[0;3]).is_err());
+        for index in 0..30 {
+            recorder.write_nv12(&frame).unwrap();
+            pcm.clear();
+            for i in 0..1600 {
+                let phase = f64::from(index*1600+i)*440.0*std::f64::consts::TAU/48_000.0;
+                let value = (phase.sin()*4096.0) as i16;
+                pcm.extend_from_slice(&value.to_le_bytes());
+                pcm.extend_from_slice(&value.to_le_bytes());
+            }
+            recorder.write_pcm16(&pcm).unwrap();
+        }
+        assert_eq!(recorder.frames_written(),30);
+        assert_eq!(recorder.audio_frames_written(),48_000);
+        recorder.finish().unwrap();
+
+        let _runtime = MediaRuntime::new().unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: runtime is active, URL terminated and COM objects remain
+        // alive throughout the synchronous source-reader calls.
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()),None::<&IMFAttributes>).unwrap();
+            let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let audio_stream = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+            assert_eq!(reader.GetNativeMediaType(video_stream,0).unwrap().GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_H264);
+            assert_eq!(reader.GetNativeMediaType(audio_stream,0).unwrap().GetGUID(&MF_MT_SUBTYPE).unwrap(), MFAudioFormat_AAC);
+            let pcm_type = audio_type(audio,false).unwrap();
+            reader.SetCurrentMediaType(audio_stream,None,&pcm_type).unwrap();
+            let mut decoded_bytes = 0u64;
+            let mut eos = false;
+            for _ in 0..256 {
+                let mut flags = 0;
+                let mut sample = None;
+                reader.ReadSample(audio_stream,0,None,Some(&mut flags),None,Some(&mut sample)).unwrap();
+                assert_eq!(flags & MF_SOURCE_READERF_ERROR.0 as u32,0);
+                if let Some(sample) = sample {
+                    decoded_bytes += u64::from(sample.GetTotalLength().unwrap());
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { eos=true; break; }
+            }
+            assert!(eos,"AAC decoder did not reach EOS");
+            // Allow encoder priming and padding: compare within two AAC frames.
+            assert!(decoded_bytes.abs_diff(48_000*4) <= 2*1024*4,
+                "unexpected PCM byte count: {decoded_bytes}");
         }
     }
 }
