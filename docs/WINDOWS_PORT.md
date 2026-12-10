@@ -22,7 +22,7 @@ cargo test --locked -p midulive
 
 ## Phase 1: shared frame timing
 
-The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. Linux CI passed; Windows and macOS validation of the timing changes remains pending.
+The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. Windows and Linux CI passed; macOS validation of timing changes remains pending.
 
 ## CI findings
 
@@ -39,13 +39,13 @@ cargo test --locked -p aethercast-windows-platform
 cargo run --locked -p aethercast-windows-platform --example gpu_probe
 ```
 
-The Windows CI job runs both commands. Compilation and physical GPU verification of this new module are pending. See [DXGI enumeration](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1) and [windows-rs D3D11 bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html).
+The Windows CI job runs both commands. Compilation and diagnostic execution passed on Windows CI; physical GPU verification remains pending. See [DXGI enumeration](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1) and [windows-rs D3D11 bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html).
 
 ## Phase 3: owned D3D11 resources
 
 `crates/windows-platform/src/graphics.rs` adds a safe resource boundary around owned COM device and texture interfaces. A specific adapter is selected by its current LUID, with an explicit WARP software path for headless diagnostics. The device requires D3D feature level 11.0 or 11.1. BGRA textures are single-sample, GPU-default usage, render-target and shader-resource capable, with no CPU access flags or cross-device sharing. Allocation rejects zero and oversized dimensions, and native errors propagate. The immediate context is intentionally not exposed until its synchronization contract is designed.
 
-The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. Compilation and execution of this new test remain pending. The integration review replaced the DXGI adapter reference conversion with explicit deref coercion, matching the binding inheritance.
+The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. The WARP test passed on Windows CI. The integration review replaced the DXGI adapter reference conversion with explicit deref coercion, matching the binding inheritance.
 
 CI now runs development checks on pull requests and main pushes, rather than duplicate push and PR workflows that cancel one another. See the [D3D11CreateDevice binding](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html), [CreateTexture2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d) and [resource usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage).
 
@@ -55,11 +55,25 @@ CI now runs development checks on pull requests and main pushes, rather than dup
 - First post-merge [CI run](https://github.com/LiliumFra/AetherCast/actions/runs/48461824575) was queued when inspected. Subsequent documentation commits can supersede that run; consult [Actions](https://github.com/LiliumFra/AetherCast/actions) for the current main revision.
 - No Windows desktop executable, release or GPU performance claim is certified.
 
+## Phase 4: DXGI monitor capture (experimental)
+
+`DesktopCapture` explicitly selects a current desktop output by adapter LUID, output index and name, creates a D3D11 device on that adapter, acquires desktop updates using `IDXGIOutputDuplication`, and copies each valid BGRA image into a reusable device-local texture. `Acquired` releases every acquired frame, including error paths. The private immediate context is confined to the session thread; the returned texture is borrowed until the next update. There is one GPU-side copy, not a verified zero-copy pipeline. Native timeouts return no frame, and access loss is propagated to the caller for session recreation.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --example desktop_capture
+# Choose the actual listed index, e.g. 0, for a ten-second capture diagnostic:
+cargo run --locked -p aethercast-windows-platform --example desktop_capture -- 0
+```
+
+The example never saves or sends images. CI enumerates outputs only; actual acquisition requires an interactive desktop. Rotation and separate cursor composition, recovery orchestration, individual window capture (Windows Graphics Capture), hardware encoding and integration into the existing application remain unimplemented. Protected content may be masked by Windows. QPC ticks are not nanoseconds; conversion and synchronization remain pending.
+
+[Microsoft Desktop Duplication API](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api) · [windows-rs 0.62.2 interface](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Dxgi/struct.IDXGIOutputDuplication.html).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
-- Design safe platform-neutral ownership of GPU frames and device sessions. Prototype D3D11 with Windows Graphics Capture and DXGI fallback.
+- Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
 - Enumerate audio devices and implement WASAPI capture and loopback, clock synchronization and recovery.
 - Evaluate Media Foundation hardware MFTs and vendor encoders for H.264/HEVC; establish software fallback.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
