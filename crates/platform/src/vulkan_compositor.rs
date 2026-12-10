@@ -108,6 +108,15 @@ impl Nv12FrameData {
     }
 }
 
+/// Salida BGRA leída de GPU para preview. `stride` está alineado a 256 bytes,
+/// igual que los pools CPU usados para subir frames a wgpu.
+pub struct BgraFrameData {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub stride: usize,
+}
+
 /// Contexto persistente de composición Vulkan/wgpu.
 pub struct VulkanCompositor {
     // Rust destruye los campos en orden de declaración. Los recursos hijos deben
@@ -155,6 +164,7 @@ struct TargetResources {
     color_view: wgpu::TextureView,
     nv12_buffer: wgpu::Buffer,
     readback_buffer: wgpu::Buffer,
+    bgra_readback_buffer: Option<wgpu::Buffer>,
     convert_bind_group: wgpu::BindGroup,
     y_stride: usize,
     uv_stride: usize,
@@ -393,6 +403,102 @@ impl VulkanCompositor {
         };
         self.retire_keepalive(keepalive);
         Ok(texture)
+    }
+
+    /// Rasteriza capas y lee el target BGRA para preview. Sigue siendo una
+    /// copia GPU→CPU, pero evita la conversión compute a NV12 y la posterior
+    /// conversión flotante YUV→RGB en la UI.
+    pub fn render_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        layers: &[VulkanLayer<'_>],
+        bt601: bool,
+        video_range: bool,
+    ) -> Result<BgraFrameData, String> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(format!("tamaño de lienzo no admitido {width}x{height}"));
+        }
+        if !self
+            .targets
+            .contains_key(&(width, height, bt601, video_range))
+            && self.targets.len() >= 8
+        {
+            self.retire_current_targets();
+        }
+        self.ensure_target(width, height, bt601, video_range)?;
+        let target = self
+            .targets
+            .get(&(width, height, bt601, video_range))
+            .ok_or("target Vulkan no inicializado")?;
+        let bgra_readback_buffer = target
+            .bgra_readback_buffer
+            .as_ref()
+            .ok_or("target BGRA Vulkan sin readback")?;
+        let (render_submission, render_keepalive) =
+            self.render_color_layers(width, height, layers, target)?;
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(render_submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .map_err(|error| format!("falló la espera del render Vulkan: {error}"))?;
+        drop(render_keepalive);
+        self.retired_targets.clear();
+
+        let stride = align(width as usize * 4, 256);
+        let byte_len = stride * height as usize;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("midulive-bgra-readback-encoder"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.color_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: bgra_readback_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = self.queue.submit(std::iter::once(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        bgra_readback_buffer
+            .slice(..byte_len as u64)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            })
+            .map_err(|error| format!("falló la espera del readback BGRA Vulkan: {error}"))?;
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|error| format!("no llegó el mapeo BGRA Vulkan: {error}"))?
+            .map_err(|error| format!("no se pudo mapear la salida BGRA Vulkan: {error}"))?;
+        let mapped = bgra_readback_buffer
+            .slice(..byte_len as u64)
+            .get_mapped_range()
+            .map_err(|error| format!("rango mapeado BGRA no disponible: {error}"))?;
+        let data = mapped[..byte_len].to_vec();
+        drop(mapped);
+        bgra_readback_buffer.unmap();
+        Ok(BgraFrameData { width, height, data, stride })
     }
 
     /// Rasteriza capas y convierte el resultado a NV12 compacto. `bt601` y
@@ -794,7 +900,7 @@ impl VulkanCompositor {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -814,6 +920,15 @@ impl VulkanCompositor {
             size: byte_len as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
+        });
+        let bgra_stride = align(width as usize * 4, 256);
+        let bgra_readback_buffer = (bt601 && !video_range).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("midulive-bgra-readback"),
+                size: (bgra_stride * height as usize) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         });
         let params = ConvertParams {
             width,
@@ -858,6 +973,7 @@ impl VulkanCompositor {
                 color_view,
                 nv12_buffer,
                 readback_buffer,
+                bgra_readback_buffer,
                 convert_bind_group,
                 y_stride,
                 uv_stride,
@@ -1573,6 +1689,35 @@ mod tests {
             "UV inesperado para rojo: {:?}",
             &uv[..2]
         );
+    }
+
+    #[test]
+    fn bgra_preview_readback_returns_color_on_vulkan() {
+        let _serial = test_lock();
+        let _shared_guard = SharedGuard;
+        let Ok(mut compositor) = VulkanCompositor::new() else {
+            eprintln!("wgpu/Vulkan no disponible; se omite readback BGRA");
+            return;
+        };
+        let layer = VulkanLayer {
+            content: VulkanLayerContent::Color(0xff0000),
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+            opacity: 1.0,
+            region: [0.0, 0.0, 1.0, 1.0],
+            shape: None,
+            shadow: None,
+            person: None,
+        };
+        let frame = compositor
+            .render_bgra(64, 64, &[layer], true, false)
+            .unwrap();
+        let offset = 32 * frame.stride + 32 * 4;
+        assert_eq!(frame.width, 64);
+        assert!(frame.stride >= 64 * 4);
+        assert_eq!(&frame.data[offset..offset + 4], &[0, 0, 255, 255]);
     }
 
     #[test]

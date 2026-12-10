@@ -171,6 +171,43 @@ impl PixelBuffer {
         })))
     }
 
+    /// Publica un plano BGRA ya materializado sin copiarlo. El stride puede
+    /// llevar padding de alineación, pero debe cubrir todas las filas.
+    pub fn from_bgra_plane(
+        width: u32,
+        height: u32,
+        matrix: ColorMatrix,
+        data: Vec<u8>,
+        stride: usize,
+    ) -> Option<Self> {
+        let (width, height) = (width as usize, height as usize);
+        let row_bytes = width.checked_mul(4)?;
+        if width == 0
+            || height == 0
+            || stride < row_bytes
+            || data.len()
+                < stride
+                    .checked_mul(height.checked_sub(1)?)?
+                    .checked_add(row_bytes)?
+        {
+            return None;
+        }
+        Some(Self(Arc::new(Storage {
+            width,
+            height,
+            pixel_format: PIXEL_FORMAT_32BGRA,
+            matrix,
+            p3: false,
+            planes: vec![PlaneStorage {
+                data,
+                stride,
+                width,
+                height,
+            }],
+            gpu_texture: None,
+        })))
+    }
+
     /// Crea un frame BGRA/RGBA cuya imagen ya reside en una textura del
     /// dispositivo Vulkan compartido (por ejemplo un DMA-BUF importado). No hay
     /// planos CPU; el consumidor debe ser el compositor Vulkan.

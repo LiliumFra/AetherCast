@@ -787,6 +787,16 @@ fn prepare_content<'a>(content: &'a LayerContent) -> Option<PreparedContent<'a>>
     }
 }
 
+fn bgra_frame_data_to_buffer(frame: platform::vulkan_compositor::BgraFrameData) -> Option<PixelBuffer> {
+    PixelBuffer::from_bgra_plane(
+        frame.width,
+        frame.height,
+        ColorMatrix::Bt601,
+        frame.data,
+        frame.stride,
+    )
+}
+
 fn nv12_frame_data_to_buffer(
     frame: platform::vulkan_compositor::Nv12FrameData,
     matrix: ColorMatrix,
@@ -906,6 +916,15 @@ fn render_layers_vulkan(
         return PixelBuffer::from_gpu_texture(width, height, format, matrix, texture).ok_or_else(
             || VulkanRenderError::Failed("no se pudo publicar la salida GPU Vulkan".to_string()),
         );
+    }
+    if matches!(target, Target::Preview(..)) {
+        let frame = vulkan
+            .lock()
+            .render_bgra(width, height, &gpu_layers, bt601, video_range)
+            .map_err(VulkanRenderError::Failed)?;
+        return bgra_frame_data_to_buffer(frame).ok_or_else(|| {
+            VulkanRenderError::Failed("no se pudo copiar la salida BGRA Vulkan".to_string())
+        });
     }
     let frame = vulkan
         .lock()
@@ -1251,6 +1270,27 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
     }
 }
 
+fn write_bgra(rgba: &[[f32; 4]], width: usize, height: usize) -> Option<PixelBuffer> {
+    let pool = BufferPool::new(width as u32, height as u32, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt601)?;
+    let mut out = pool.next_mut()?;
+    {
+        let mut lock = out.lock()?;
+        let mut plane = lock.plane_mut(0)?;
+        for y in 0..height {
+            let row = plane.row_mut(y, width * 4)?;
+            for x in 0..width {
+                let px = rgba[y * width + x];
+                let offset = x * 4;
+                row[offset] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                row[offset + 1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                row[offset + 2] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                row[offset + 3] = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    Some(out.into_shared())
+}
+
 fn write_nv12(
     rgba: &[[f32; 4]],
     width: usize,
@@ -1343,7 +1383,7 @@ fn render_layers(layers: &[Layer], width: u32, height: u32, target: Target) -> O
     }
     match target {
         Target::Program => write_nv12(&rgba, width, height, ColorMatrix::Bt709, true),
-        Target::Preview(..) => write_nv12(&rgba, width, height, ColorMatrix::Bt601, false),
+        Target::Preview(..) => write_bgra(&rgba, width, height),
     }
 }
 
