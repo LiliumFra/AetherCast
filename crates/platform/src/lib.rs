@@ -77,6 +77,8 @@ pub mod v4l2;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(target_os = "linux")]
+pub mod vulkan;
+#[cfg(target_os = "linux")]
 #[path = "process_linux.rs"]
 pub mod process;
 

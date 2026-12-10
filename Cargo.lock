@@ -4304,6 +4304,7 @@ dependencies = [
 name = "midulive-platform"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "ashpd 0.14.3",
  "block2 0.6.2",
  "cpal",
