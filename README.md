@@ -13,9 +13,9 @@ AetherCast is an independent, native Rust streaming and audiovisual production p
 
 | Platform | Current status |
 | --- | --- |
-| Windows 10/11 x64 | Native application port in development; protocol CI targets Windows Server |
+| Windows 10/11 x64 | Native application port in development; initial portable protocol tests passed on Windows Server; native graphics tests pending |
 | macOS 14+ (Apple Silicon) | Upstream source retained; fork regression testing pending |
-| Linux | Portable protocol testing; desktop application planned |
+| Linux | Initial portable protocol tests passed; desktop application planned |
 | Windows ARM64 | Future target |
 
 ## Product direction
@@ -30,17 +30,25 @@ The Windows port aims to preserve this behavior using native capture, GPU compos
 git clone https://github.com/LiliumFra/AetherCast.git
 cd AetherCast
 git remote add upstream https://github.com/midudev/midulive.git
-git switch port/windows-foundation
 cargo test --locked -p aethercast-portable-core
 ```
 
 The original macOS application can be built for development on macOS 14+ with stable Rust using `cargo run --release -p midulive`. The current binary still uses the upstream name; do not distribute it as AetherCast.
 
-- [Windows port and verification backlog](https://github.com/LiliumFra/AetherCast/blob/port/windows-foundation/docs/WINDOWS_PORT.md)
+- [Windows port and verification backlog](docs/WINDOWS_PORT.md)
 - [Developer guide](docs/DEVELOPMENT.md)
 - [Inherited macOS user guide](docs/GUIDE.md)
-- [Development pull request](https://github.com/LiliumFra/AetherCast/pull/1)
+- [Foundation integration (merged pull request)](https://github.com/LiliumFra/AetherCast/pull/1)
 - [Continuous integration](https://github.com/LiliumFra/AetherCast/actions)
+
+### Experimental Windows graphics diagnostic
+
+```powershell
+cargo test --locked -p aethercast-windows-platform
+cargo run --locked -p aethercast-windows-platform --example gpu_probe
+```
+
+This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not the streaming application. The native graphics crate is experimental and its integration CI is pending.
 
 ## Contributing
 
