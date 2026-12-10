@@ -7,11 +7,11 @@ use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::Win32::Media::MediaFoundation::*;
 use crate::audio::Apartment;
 
-struct MediaRuntime {
+pub(crate) struct MediaRuntime {
     _apartment: Apartment,
 }
 impl MediaRuntime {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let apartment = Apartment::enter()?;
         // SAFETY: initialized COM apartment; one startup balanced by Drop.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
@@ -44,13 +44,13 @@ impl VideoSettings {
         self.width.checked_mul(self.height).and_then(|n| n.checked_mul(3)).map(|n| n / 2)
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))
     }
-    fn boundary(self, index: u64) -> Result<i64> {
+    pub(crate) fn boundary(self, index: u64) -> Result<i64> {
         i64::try_from(u128::from(index) * 10_000_000 / u128::from(self.fps))
             .map_err(|_| Error::from_hresult(E_INVALIDARG))
     }
 }
 
-fn media_type(settings: VideoSettings, subtype: &GUID, encoded: bool) -> Result<IMFMediaType> {
+pub(crate) fn media_type(settings: VideoSettings, subtype: &GUID, encoded: bool) -> Result<IMFMediaType> {
     // SAFETY: caller has initialized MF. Attribute keys and values are valid,
     // and the media type is an owned COM interface.
     unsafe {
@@ -75,12 +75,12 @@ fn media_type(settings: VideoSettings, subtype: &GUID, encoded: bool) -> Result<
     }
 }
 
-struct BufferLock<'a> {
-    buffer: &'a IMFMediaBuffer,
-    active: bool,
+pub(crate) struct BufferLock<'a> {
+    pub(crate) buffer: &'a IMFMediaBuffer,
+    pub(crate) active: bool,
 }
 impl BufferLock<'_> {
-    fn unlock(mut self) -> Result<()> {
+    pub(crate) fn unlock(mut self) -> Result<()> {
         self.active = false;
         // SAFETY: corresponds to one successful Lock.
         unsafe { self.buffer.Unlock() }
@@ -142,7 +142,7 @@ fn audio_type(settings: AudioSettings, encoded: bool) -> Result<IMFMediaType> {
     }
 }
 
-fn create_sample(data: &[u8], start: i64, duration: i64) -> Result<IMFSample> {
+pub(crate) fn create_sample(data: &[u8], start: i64, duration: i64) -> Result<IMFSample> {
         let length = u32::try_from(data.len()).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         if length == 0 || duration <= 0 { return Err(Error::from_hresult(E_INVALIDARG)); }
         // SAFETY: MF runtime and writer are alive; buffer capacity is validated
