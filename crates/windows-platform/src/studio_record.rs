@@ -87,3 +87,30 @@ fn record(selected:DisplayInfo,directory:PathBuf,seconds:u32,stop:&AtomicBool,pr
     })();
     result.map_err(|e|Failure{message:e.to_string(),partial:Some(path)})
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn display(rotation:i32)->DisplayInfo{
+        DisplayInfo{adapter_luid:0,output_index:0,name:"test".into(),desktop_bounds:(0,0,320,240),rotation}
+    }
+    #[test]
+    fn rejects_invalid_duration_and_rotation_before_spawning(){
+        assert!(RecordingJob::start(display(1),PathBuf::new(),0).is_err());
+        assert!(RecordingJob::start(display(1),PathBuf::new(),61).is_err());
+        assert!(RecordingJob::start(display(2),PathBuf::new(),10).is_err());
+    }
+    #[test]
+    fn pre_cancelled_job_never_opens_capture_or_creates_output(){
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("aethercast-cancel-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let cancel=AtomicBool::new(true);let progress=AtomicU64::new(0);
+        assert!(matches!(record(display(1),dir.clone(),10,&cancel,&progress),Ok(Outcome::CancelledBeforeStart)));
+        assert_eq!(progress.load(Ordering::Acquire),0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),0);
+    }
+}
