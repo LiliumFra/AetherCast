@@ -87,6 +87,26 @@ impl HardwareEncoder{
         };
         Ok(Self{events,transform,_activation:activation,settings,index:0,credits:0,failed:false,_manager:manager,device,clsid,_runtime:runtime})
     }
+    /// Optional Annex B sequence header from the negotiated media type.
+    pub fn sequence_header(&self)->Result<Option<Vec<u8>>>{
+        // SAFETY: owned configured transform and bounded initialized storage.
+        unsafe{
+            let media=self.transform.GetOutputCurrentType(0)?;
+            let size=match media.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER){
+                Ok(size)=>size,
+                Err(e) if e.code()==MF_E_ATTRIBUTENOTFOUND=>return Ok(None),
+                Err(e)=>return Err(e),
+            };
+            if size==0{return Ok(None)}
+            if size>65536{return Err(Error::from_hresult(E_INVALIDARG))}
+            let mut header=vec![0;size as usize];
+            let mut actual=0;
+            media.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER,&mut header,Some(&mut actual))?;
+            if actual==0||actual>size{return Err(Error::from_hresult(E_FAIL))}
+            header.truncate(actual as usize);
+            Ok(Some(header))
+        }
+    }
     fn event(&self,deadline:Instant)->Result<u32>{
         loop{
             if Instant::now()>=deadline{return Err(Error::from_hresult(E_FAIL))}
