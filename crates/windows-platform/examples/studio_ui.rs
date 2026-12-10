@@ -5,7 +5,9 @@ mod studio {
     use aethercast_windows_platform::{adapters,audio::{named_endpoints,NamedEndpoint},codec_probe::{hardware_encoders,Codec},graphics::{displays,DisplayInfo},video_source::cameras,studio_record::{RecordingJob,RecordingOptions,Outcome}};
     use gpui_kit::*;
     use std::{path::PathBuf,time::Duration};
+    actions!(studio, [StopRecording]);
     struct Studio{
+        focus:FocusHandle,
         rows:Vec<(String,String)>,
         monitors:Vec<DisplayInfo>,
         selected:Option<usize>,
@@ -24,7 +26,7 @@ mod studio {
     }
     impl Studio{
         fn new(cx:&mut Context<Self>)->Self{
-            let mut studio=Self{rows:Vec::new(),monitors:Vec::new(),selected:None,audio_devices:Vec::new(),audio_gains:Vec::new(),options:RecordingOptions::default(),loading:false,job:None,stopping:false,frames:0,
+            let mut studio=Self{focus:cx.focus_handle(),rows:Vec::new(),monitors:Vec::new(),selected:None,audio_devices:Vec::new(),audio_gains:Vec::new(),options:RecordingOptions::default(),loading:false,job:None,stopping:false,frames:0,
                 directory:std::env::current_dir().ok(),status:"Select a monitor to record.".into()};
             studio.refresh(cx);studio
         }
@@ -93,9 +95,11 @@ mod studio {
             let running=self.job.is_some();
             let enabled=!self.loading&&!running&&self.selected.and_then(|i|self.monitors.get(i)).is_some_and(|m|m.rotation==1)&&self.directory.is_some()&&self.audio_gains.iter().filter(|g|g.is_some()).count()<=8;
             let folder=self.directory.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Unavailable".into());
-            div().size_full().bg(rgb(0x111827)).text_color(rgb(0xf8fafc)).p_6().flex().flex_col().gap_3()
+            div().size_full().track_focus(&self.focus).key_context("AetherCastStudio")
+                .on_action(cx.listener(|this,_:&StopRecording,_,cx|this.stop(cx)))
+                .bg(rgb(0x111827)).text_color(rgb(0xf8fafc)).p_6().flex().flex_col().gap_3()
                 .child(div().text_xl().child("AetherCast · Windows studio preview"))
-                .child(div().text_sm().text_color(rgb(0x9ca3af)).child("Local recording. Audio is off by default; only selected endpoints are captured. SDR monitor required. No networking."))
+                .child(div().text_sm().text_color(rgb(0x9ca3af)).child("Local recording. Audio off by default. Full-monitor capture may include private notifications; enable Windows Do not disturb before recording. No networking."))
                 .child(div().id("refresh-devices").cursor_pointer().bg(rgb(0x1f2937)).rounded_md().px_3().py_2()
                     .child(if self.loading{"Inspecting devices…"}else{"Refresh device list"})
                     .on_click(cx.listener(|this,_,_,cx|this.refresh(cx))))
@@ -151,7 +155,7 @@ mod studio {
                     .child(div().id("start-record").rounded_md().px_3().py_2().bg(rgb(if enabled{0x2563eb}else{0x374151}))
                         .child(format!("Record {} seconds",self.options.seconds)).on_click(cx.listener(|this,_,_,cx|this.start(cx))))
                     .child(div().id("stop-record").rounded_md().px_3().py_2().bg(rgb(if running&&!self.stopping{0xb91c1c}else{0x374151}))
-                        .child("Stop and save").on_click(cx.listener(|this,_,_,cx|this.stop(cx)))))
+                        .child("Stop and save (Ctrl+Shift+R)").on_click(cx.listener(|this,_,_,cx|this.stop(cx)))))
                 .child(div().text_sm().child(format!("{} / {} frames · {}",self.frames,u64::from(self.options.seconds)*u64::from(self.options.fps),self.status)))
                 .child(div().text_sm().text_color(rgb(0x9ca3af)).child("Closing during capture requests Stop and save; close again after finalization. Forced process termination can leave an incomplete file."))
                 .child(div().id("capabilities").flex_1().overflow_y_scroll().flex().flex_col().gap_1()
@@ -163,6 +167,7 @@ mod studio {
     pub fn run(){
         gpui_kit::application().with_quit_mode(QuitMode::LastWindowClosed).run(|cx:&mut App|{
             gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new("ctrl-shift-r",StopRecording,Some("AetherCastStudio"))]);
             let bounds=Bounds::centered(None,size(px(960.),px(860.)),cx);
             let result=gpui_kit::open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(bounds)),
@@ -175,7 +180,9 @@ mod studio {
                         if studio.job.is_some(){studio.stop(cx);false}else{true}
                     }).unwrap_or(true)
                 });
-                Studio::new(cx)
+                let studio=Studio::new(cx);
+                studio.focus.focus(window);
+                studio
             }));
             if let Err(error)=result{eprintln!("Could not open studio preview: {error}");cx.quit();return}
             cx.activate(true);
