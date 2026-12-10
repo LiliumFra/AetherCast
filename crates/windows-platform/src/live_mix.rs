@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use windows::core::{Error,Result};
 use windows::Win32::Foundation::E_INVALIDARG;
-use aethercast_portable_core::{audio_timeline::packet_span,audio_mix::{Track,mix_stereo}};
+use midulive_portable_core::{audio_timeline::packet_span,audio_mix::{Track,mix_stereo}};
 use crate::{audio::{AudioCapture,AudioEndpoint,Pcm16Converter},clock::QpcClock};
 
 const RATE:u32=48_000;
