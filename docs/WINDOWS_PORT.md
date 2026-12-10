@@ -312,3 +312,20 @@ cargo test --locked -p aethercast-windows-platform overlay::tests
 The manual workflow now includes compilation of the optional studio example without opening it. No workflow has been dispatched; no new Rust code has been compiled here. Cargo is unavailable locally and GitHub DNS resolution fails. The lockfile addition is hand-edited and must be verified with Cargo. No hardware, UI or runtime performance is certified. The community fork remains read-only; main and upstream/windows-backend are unchanged until the integration branch is validated. WebView2, Windows ML, production scene editor, full GPUI engine integration, branded installer and independent release remain pending.
 
 References: [WIC and Direct2D alpha formats](https://learn.microsoft.com/en-us/windows/win32/direct2d/supported-pixel-formats-and-alpha-modes), [DirectWrite factory](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/DirectWrite/struct.IDWriteFactory.html), [D3D11 device flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_create_device_flag), [MF DXGI device manager](https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nn-mfobjects-imfdxgidevicemanager).
+
+## Phase 14: interactive monitor recording in the GPUI preview
+
+The studio now has a real video-only recording control. Device enumeration returns monitor descriptors; the user must select a monitor and press Record 10 seconds. The output directory is the current working directory, displayed before recording. Each recording creates a new unique session directory with recording.mp4; no existing session is overwritten. No network or microphone is accessed.
+
+`studio_record.rs` keeps capture, D3D readback and the Media Foundation sink writer on a dedicated native worker. No COM interface crosses threads. The worker revalidates the selected monitor descriptor, rejects unsupported rotation, assumes SDR (HDR is not detected), waits up to five seconds for the initial frame and submits video at a fixed 30 fps with 6 Mb/s H.264 software encoding. Cancellation is cooperative, checked between frames; once writing starts at least one frame is submitted before normal finalization. A two-second lag guard ends and attempts to finalize a partial recording. Native calls may block; cancellation cannot interrupt a hung driver.
+
+The UI polls atomic frame counts and joins only finished workers. Stop and save requests cancellation; completion/error and the output path are displayed after the writer is finalized. Normal window close while a job is active requests stop and is vetoed until completion; close again after the result. Forced termination or a driver/encoder failure can leave an incomplete MP4, identified by the error path. No success is reported without successful Finalize. Recording is experimental, does not include audio, preview, HDR conversion, hardware encoding, an editable output folder or a full scene editor.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --features studio-ui --example studio_ui
+cargo test --locked -p aethercast-windows-platform studio_record::tests
+```
+
+Two tests check rejection before worker creation and pre-cancellation without any device access or output file. No Actions or tests were run. Manual acceptance: choose a nonrotated SDR monitor; record a full ten-second clip, then stop a second clip early; confirm both decode and verify dimensions, duration and no audio. Try closing during recording and verify the close is deferred; unplug or resize a display and verify errors, and verify prior files are preserved. The original macOS app and upstream contribution remain unchanged.
+
+Reference: [IMFSinkWriter::Finalize](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsinkwriter-finalize).
