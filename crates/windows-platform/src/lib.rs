@@ -5,6 +5,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod audio;
+pub mod clock;
 pub mod graphics;
 pub use graphics::{BgraTexture, GraphicsDevice};
 
