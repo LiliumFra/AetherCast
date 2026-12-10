@@ -146,7 +146,7 @@ References: [H.264 MFT](https://learn.microsoft.com/en-us/windows/win32/medfound
 ## Phase 9: elementary AAC and desktop RTMP integration (experimental)
 
 - `aac.rs` creates the native synchronous AAC-LC MFT (AACMFTEncoder). PCM16 stereo chunks at 44.1/48 kHz are buffered into 1024-frame blocks; the final block may be padded, and delayed packets are drained. The output media type's HEAACWAVEINFO extension and AudioSpecificConfig must match the selected two-byte LC configuration. No ADTS wrapper is written.
-- `stream.rs` adds optional audio to the original video publisher without changing the video-only constructor. It sends AAC configuration before the first compressed audio frame, checks monotonic timestamps independently per track, and terminates the session on errors. No inter-track reordering buffer or AAC priming compensation yet.
+- `stream.rs` adds optional audio to the original video publisher without changing the video-only constructor. It sends AAC configuration before the first compressed audio frame, checks monotonic timestamps independently per track, and terminates the session on errors. Phase 10 adds bounded inter-track ordering; AAC priming compensation remains pending.
 - `src/audio_timeline.rs` provides a common checked QPC-to-sample clipping function for recording and streaming; tests cover preroll, overlapping packets, session end and extreme timestamps.
 - `stream_desktop.rs` explicitly selects a monitor and optional stereo endpoint, reuses DXGI, NV12 conversion, WASAPI and QPC, and publishes only to localhost. It stops on resolution changes or excessive lag. The existing synthetic pattern diagnostic now publishes both H.264 and AAC.
 
@@ -158,17 +158,41 @@ cargo run --locked -p aethercast-windows-platform --example stream_desktop -- 0 
 cargo run --locked -p aethercast-windows-platform --example stream_desktop -- 0 10 1935 0
 ```
 
-The stream path currently accepts only stereo 44.1/48 kHz audio, SDR nonrotated monitors, one audio source and software encoding. The diagnostic does not connect to remote destinations. The live path is synchronous and may fall behind on high resolutions or slow networks. Device recovery, interleaving/jitter control, AAC priming, audio drift correction, adaptive resampling, mixing, hardware encoding and physical playback verification remain pending. No new code has been compiled or executed. Both workflows remain manual.
+The stream path currently accepts only stereo 44.1/48 kHz audio, SDR nonrotated monitors, one audio source and software encoding. The diagnostic does not connect to remote destinations. The live path is synchronous and may fall behind on high resolutions or slow networks. Device recovery, network jitter control, AAC priming, audio drift correction, adaptive resampling, live multi-endpoint mixing, hardware encoding and physical playback verification remain pending. No new code has been compiled or executed. Both workflows remain manual.
 
 References: [Microsoft AAC encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/aac-encoder), [windows-rs 0.62.2 AACMFTEncoder](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/constant.AACMFTEncoder.html), [IMFTransform](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFTransform.html).
+
+## Phase 10: six new media components (experimental)
+
+1. `src/audio_mix.rs`: bounded PCM16 mono/stereo mixing with independent linear gain, a wide accumulator, and final saturation only. Sources must already share a sample rate and timeline.
+2. `src/audio_resample.rs`: packet-continuous rational-phase linear upsampling (8–48 kHz input, up to 48 kHz output). Exact output-count and chunk-boundary tests. It rejects downsampling; linear interpolation is a reference, not a bandlimited production resampler or adaptive clock-drift controller.
+3. `src/scene_compose.rs`: CPU SDR BGRA reference compositor with layer ordering, nearest-neighbor scaling, clipping, straight alpha and global opacity. This is not a GPU compositor, color-managed/HDR renderer or integrated scene editor.
+4. `windows_list.rs`: local Win32/DWM window enumeration, filtering visible titled non-minimized and non-cloaked windows. HWNDs are ephemeral and titles stay local; no window capture is implemented here.
+5. `codec_probe.rs`: enumerate registered hardware MFT candidates for NV12-to-H.264, HEVC and AV1 using MFTEnumEx; RAII releases activation interfaces and task memory. This discovers registered transforms, not successful activation, actual hardware acceleration, specific vendor API support or codec throughput.
+6. `src/packet_interleave.rs`: ordered, bounded audiovisual queue integrated into VideoPublisher. Per-track timestamps are nondecreasing; sequence headers precede their own samples. Audio/video heads are merged by timestamp, video-only mode does not wait, both encoders drain before final flush. The queue rejects overflow (32 MiB or 2048 packets) rather than silently dropping data. It deliberately waits for both enabled tracks and does not implement reconnection or adaptive latency.
+
+The synthetic stream diagnostic now composes two BGRA layers, converts to NV12, mixes two generated audio tones (440/660 Hz) at 44.1 kHz, upsamples to 48 kHz and publishes H.264/AAC through the ordered queue. This exercises the new reference modules without touching real devices; runtime playback has not been verified.
+
+```powershell
+# Read-only encoder registration diagnostics:
+cargo run --locked -p aethercast-windows-platform --example capabilities
+# Explicit local window title listing (never enabled in CI):
+cargo run --locked -p aethercast-windows-platform --example capabilities -- --windows
+# Synthetic A/V integration requires a separate local RTMP server:
+cargo run --locked -p aethercast-windows-platform --example stream_test_pattern -- 10 1935
+```
+
+Five new portable tests cover mixing saturation/layout, resampling packet independence, clipped composition, ordered headers and bounded packet capacity. These and the new diagnostics remain uncompiled/unexecuted. CI is manual-only and prepared to run the codec discovery example without window titles, capture or network streaming.
+
+References: [MFTEnumEx and ownership](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex), [Windows enumeration sample](https://github.com/microsoft/Windows.UI.Composition-Win32-Samples/blob/master/cpp/ScreenCaptureforHWND/ScreenCaptureforHWND/Win32WindowEnumeration.h), [windows-rs 0.62.2 EnumWindows](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/WindowsAndMessaging/fn.EnumWindows.html), [linear interpolation limitations](https://www.dsprelated.com/freebooks/pasp/Linear_Interpolation_Resampling.html).
 
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
-- Validate WASAPI capture/loopback on physical devices; implement mixer, adaptive resampling, event-driven capture, clock drift correction and recovery.
-- Validate integrated H.264/AAC MP4 and RTMP publishing; implement inter-track buffering, encoder priming handling, D3D11/NV12 surface interop, HEVC and hardware encoder selection.
+- Validate WASAPI capture/loopback on physical devices; integrate reference mixer with aligned live sources, implement bandlimited/adaptive resampling, event-driven capture, clock drift correction and recovery.
+- Validate integrated H.264/AAC MP4 and RTMP publishing; validate inter-track buffering, implement encoder priming handling, D3D11/NV12 surface interop, HEVC and hardware encoder selection.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
