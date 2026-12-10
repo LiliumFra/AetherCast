@@ -21,7 +21,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let w=windows()?;
         let index:usize=args[1].parse()?;
         let gpu:usize=args[2].parse()?;
-        let mut capture=WindowCapture::open(w.get(index).ok_or("invalid window")?,devices.get(gpu).ok_or("invalid GPU")?.luid)?;
+        let mut capture=WindowCapture::open_video(w.get(index).ok_or("invalid window")?,devices.get(gpu).ok_or("invalid GPU")?.luid)?;
         let end=Instant::now()+Duration::from_secs(5);
         let mut frames=0;
         while Instant::now()<end{
