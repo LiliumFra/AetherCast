@@ -1,10 +1,10 @@
 [package]
-name = "aethercast-portable-core"
+name = "midulive-portable-core"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
-description = "Cross-platform protocol and localization validation for AetherCast"
+description = "Cross-platform protocol and localization validation for Midulive"
 
 [dependencies]
 anyhow = "1.0.104"
