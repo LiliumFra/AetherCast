@@ -70,3 +70,7 @@ runner; exercise the portal on a real Wayland desktop with explicit consent.
 - Reference: [XDG ScreenCast interface](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#selectsources), including the advertised cursor flags and interface-version requirements.
 - Upstream main and the two tracked Windows ports are unchanged from the preceding check. This increment imports no upstream code.
 - Linux validation covers the validator and portable core only. Live Wayland capture, Windows and macOS are not validated by this change. Next: wire live desktop property discovery and request/response handling into a consent-gated backend.
+
+### Linux: report ScreenCast version and cursor capabilities
+
+The read-only probe now requires a valid interface version and reads cursor modes only on version 2 or newer. It reports the available flags and checks the monitor plus hidden cursor combination against the selection validator. A missing property is not treated as an empty advertised mask. The diagnostic does not request permission, start the portal, connect to PipeWire or initiate capture. See the [ScreenCast property definitions](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#properties).

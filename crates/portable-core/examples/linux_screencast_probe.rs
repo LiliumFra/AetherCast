@@ -2,7 +2,7 @@
 //! Inspect an already-running ScreenCast portal without starting a session.
 #[cfg(any(target_os = "linux", test))]
 mod model {
-    pub fn source_types(line: &[u8]) -> Option<u32> {
+    pub fn uint_property(line: &[u8]) -> Option<u32> {
         let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
         if fields.next()? != "v" || fields.next()? != "u" {
             return None;
@@ -39,12 +39,12 @@ mod model {
 
         #[test]
         fn distinguishes_zero_and_known_bits() {
-            let zero = Sources::from(source_types(b"v u 0\n").unwrap());
+            let zero = Sources::from(uint_property(b"v u 0\n").unwrap());
             assert_eq!(
                 (zero.monitor, zero.window, zero.virtual_monitor),
                 (false, false, false)
             );
-            let some = Sources::from(source_types(b"v u 5\n").unwrap());
+            let some = Sources::from(uint_property(b"v u 5\n").unwrap());
             assert_eq!(
                 (some.monitor, some.window, some.virtual_monitor),
                 (true, false, true)
@@ -53,7 +53,7 @@ mod model {
 
         #[test]
         fn preserves_unknown_flags_without_guessing_capabilities() {
-            let s = Sources::from(source_types(b"v u 10").unwrap());
+            let s = Sources::from(uint_property(b"v u 10").unwrap());
             assert_eq!(
                 s,
                 Sources {
@@ -77,15 +77,15 @@ mod model {
                 b"u",
                 b"",
             ] {
-                assert_eq!(source_types(bad), None);
+                assert_eq!(uint_property(bad), None);
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn main() -> std::process::ExitCode {
-    use std::process::{Command, ExitCode, Stdio};
+fn read_property(name: &str) -> Option<u32> {
+    use std::process::{Command, Stdio};
     let output = Command::new("busctl")
         .args([
             "--user",
@@ -100,29 +100,64 @@ fn main() -> std::process::ExitCode {
             "Get",
             "ss",
             "org.freedesktop.portal.ScreenCast",
-            "AvailableSourceTypes",
+            name,
         ])
         .stdin(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        eprintln!("ScreenCast not verified: busctl could not be launched.");
+        .output()
+        .ok()?;
+    output.status.success().then_some(())?;
+    model::uint_property(&output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    use aethercast_portable_core::screencast::{CursorMode, validate_selection};
+    use std::process::ExitCode;
+
+    let Some(version) = read_property("version").filter(|&v| v > 0) else {
+        eprintln!("ScreenCast not verified: interface version unavailable or invalid.");
         return ExitCode::FAILURE;
     };
-    if !output.status.success() {
-        eprintln!(
-            "ScreenCast not verified: user bus or running portal unavailable, or property refused."
-        );
-        return ExitCode::FAILURE;
-    }
-    let Some(bits) = model::source_types(&output.stdout) else {
-        eprintln!("ScreenCast not verified: unexpected property response.");
+    let Some(source_bits) = read_property("AvailableSourceTypes") else {
+        eprintln!("ScreenCast not verified: advertised source types unavailable or invalid.");
         return ExitCode::FAILURE;
     };
-    let sources = model::Sources::from(bits);
+    let cursor_bits = if version >= 2 {
+        let Some(bits) = read_property("AvailableCursorModes") else {
+            eprintln!("ScreenCast not verified: advertised cursor modes unavailable or invalid.");
+            return ExitCode::FAILURE;
+        };
+        Some(bits)
+    } else {
+        None
+    };
+    let sources = model::Sources::from(source_bits);
+    println!("ScreenCast interface version: {version}.");
     println!(
         "Advertised sources: monitor={}, window={}, virtual={}, unknown_bits={:#x}.",
         sources.monitor, sources.window, sources.virtual_monitor, sources.unknown_bits
     );
+    if let Some(bits) = cursor_bits {
+        println!(
+            "Advertised cursor modes: hidden={}, embedded={}, metadata={}, unknown_bits={:#x}.",
+            bits & 1 != 0,
+            bits & 2 != 0,
+            bits & 4 != 0,
+            bits & !7
+        );
+    } else {
+        println!("Legacy interface: default hidden cursor, no explicit cursor modes.");
+    }
+    let verified = validate_selection(
+        version,
+        Some(source_bits),
+        cursor_bits,
+        1,
+        false,
+        CursorMode::Hidden,
+    )
+    .is_ok();
+    println!("Monitor with hidden cursor advertised as selectable: {verified}.");
     println!("Consent, PipeWire availability, and capture were not tested.");
     ExitCode::SUCCESS
 }
