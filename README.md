@@ -13,8 +13,8 @@ AetherCast is an independent, native Rust streaming and audiovisual production p
 
 | Platform | Current status |
 | --- | --- |
-| Windows 10/11 x64 | Native application port in development; portable protocol and native graphics tests passed on Windows Server; interactive capture unverified |
-| macOS 14+ (Apple Silicon) | Upstream source retained; fork regression testing pending |
+| Windows 10/11 x64 | Native application port in development; portable protocol and native graphics tests passed on Windows Server; H.264-only MP4 round trip passed; integrated monitor/audio recording unverified |
+| macOS 14+ (Apple Silicon) | Upstream source retained; 267 regression tests passed; one telemetry test corrected, retest pending |
 | Linux | Initial portable protocol tests passed; desktop application planned |
 | Windows ARM64 | Future target |
 
@@ -48,7 +48,13 @@ cargo test --locked -p aethercast-windows-platform
 cargo run --locked -p aethercast-windows-platform --example gpu_probe
 ```
 
-This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not the streaming application. The graphics foundation passed CI; interactive monitor capture and the new audio backend remain experimental. See the [port guide](docs/WINDOWS_PORT.md) for opt-in desktop and audio diagnostics.
+This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not the streaming application. The graphics foundation passed CI; interactive monitor capture and the new audio backend remain experimental. The experimental monitor recorder now connects DXGI, CPU NV12 conversion and Media Foundation H.264/AAC. Compilation and physical testing of the integrated recorder remain pending.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --example record_desktop
+```
+
+See the [port guide](docs/WINDOWS_PORT.md) for opt-in recording commands and limitations. GitHub Actions is manual-only during implementation; no release is enabled.
 
 ## Contributing
 
