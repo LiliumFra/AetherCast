@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Explicit hardware H264 MFT, driven by asynchronous Media Foundation events.
+//! CPU NV12 input; no fallback to a software transform.
+use std::{mem::ManuallyDrop,time::{Duration,Instant}};
+use windows::core::{Error,Interface,Result,GUID};
+use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER};
+use windows::Win32::Media::MediaFoundation::*;
+use crate::{codec_probe::hardware_activations,recording::{MediaRuntime,VideoSettings,media_type,create_sample,BufferLock}};
+
+struct Activation(IMFActivate);
+impl Drop for Activation{
+    fn drop(&mut self){
+        // SAFETY: this guard owns an activation whose object was requested.
+        let _=unsafe{self.0.ShutdownObject()};
+    }
+}
+pub struct HardwarePacket{pub time_100ns:i64,pub annex_b:Vec<u8>}
+pub struct HardwareEncoder{
+    events:IMFMediaEventGenerator,transform:IMFTransform,_activation:Activation,
+    settings:VideoSettings,index:u64,credits:u32,failed:bool,
+    pub clsid:GUID,
+    _runtime:MediaRuntime,
+}
+impl HardwareEncoder{
+    /// Select an exact registered H264 CLSID. Reject unsupported configuration,
+    /// async model or nonzero stream IDs; never silently choose another encoder.
+    pub fn open(clsid:GUID,settings:VideoSettings)->Result<Self>{
+        settings.frame_bytes()?;
+        let runtime=MediaRuntime::new()?;
+        let selected=hardware_activations(crate::codec_probe::Codec::H264)?.into_iter().find(|a|{
+            // SAFETY: owned activation and valid attribute key.
+            unsafe{a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute)}.ok()==Some(clsid)
+        }).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let activation=Activation(selected);
+        // SAFETY: MF/COM initialized; all objects are owned, stream types checked.
+        let (transform,events)=unsafe{
+            let t:IMFTransform=activation.0.ActivateObject()?;
+            let attrs=t.GetAttributes()?;
+            if attrs.GetUINT32(&MF_TRANSFORM_ASYNC)?==0{return Err(Error::from_hresult(E_FAIL))}
+            attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK,1)?;
+            let (mut inputs,mut outputs)=(0,0);
+            t.GetStreamCount(&mut inputs,&mut outputs)?;
+            if inputs!=1||outputs!=1{return Err(Error::from_hresult(E_INVALIDARG))}
+            let (mut input,mut output)=([0u32],[0u32]);
+            match t.GetStreamIDs(&mut input,&mut output){
+                Ok(()) if input==[0]&&output==[0]=>{},
+                Err(e) if e.code()==windows::Win32::Foundation::E_NOTIMPL=>{},
+                _=>return Err(Error::from_hresult(E_INVALIDARG)),
+            }
+            let media=media_type(settings,&MFVideoFormat_H264,true)?;
+            media.SetUINT32(&MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_Base.0 as u32)?;
+            t.SetOutputType(0,&media,0)?;
+            t.SetInputType(0,&media_type(settings,&MFVideoFormat_NV12,false)?,0)?;
+            let events:IMFMediaEventGenerator=t.cast()?;
+            t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
+            t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
+            (t,events)
+        };
+        Ok(Self{events,transform,_activation:activation,settings,index:0,credits:0,failed:false,clsid,_runtime:runtime})
+    }
+    fn event(&self,deadline:Instant)->Result<u32>{
+        loop{
+            if Instant::now()>=deadline{return Err(Error::from_hresult(E_FAIL))}
+            // SAFETY: live asynchronous event generator, explicitly nonblocking.
+            match unsafe{self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT)}{
+                Ok(event)=>{
+                    // SAFETY: owned event and no external pointers.
+                    unsafe{event.GetStatus()?.ok()?;return event.GetType();}
+                }
+                Err(e) if e.code()==MF_E_NO_EVENTS_AVAILABLE=>std::thread::sleep(Duration::from_millis(2)),
+                Err(e)=>return Err(e),
+            }
+        }
+    }
+    fn one_output(&self)->Result<HardwarePacket>{
+        // SAFETY: called only in response to METransformHaveOutput. Own all
+        // samples/events on success and failure; bound caller allocations.
+        unsafe{
+            let info=self.transform.GetOutputStreamInfo(0)?;
+            let sample=if info.dwFlags&MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32!=0{None}else{
+                if info.cbSize>32*1024*1024{return Err(Error::from_hresult(E_FAIL))}
+                let sample=MFCreateSample()?;
+                sample.AddBuffer(&MFCreateAlignedMemoryBuffer(info.cbSize.max(4096),info.cbAlignment.saturating_sub(1))?)?;
+                Some(sample)
+            };
+            let mut data=[MFT_OUTPUT_DATA_BUFFER{dwStreamID:0,pSample:ManuallyDrop::new(sample),dwStatus:0,pEvents:ManuallyDrop::new(None)}];
+            let mut status=0;
+            let result=self.transform.ProcessOutput(0,&mut data,&mut status);
+            let sample=ManuallyDrop::take(&mut data[0].pSample);
+            drop(ManuallyDrop::take(&mut data[0].pEvents));result?;
+            if data[0].dwStatus&MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32==MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE.0 as u32{return Err(Error::from_hresult(E_FAIL))}
+            let sample=sample.ok_or_else(||Error::from_hresult(E_POINTER))?;
+            let time=sample.GetSampleTime()?;
+            let buffer=sample.ConvertToContiguousBuffer()?;
+            let (mut ptr,mut capacity,mut length)=(std::ptr::null_mut(),0,0);
+            buffer.Lock(&mut ptr,Some(&mut capacity),Some(&mut length))?;
+            let lock=BufferLock{buffer:&buffer,active:true};
+            if ptr.is_null()||length==0||length>capacity||length>32*1024*1024{return Err(Error::from_hresult(E_FAIL))}
+            let annex_b=std::slice::from_raw_parts(ptr,length as usize).to_vec();
+            lock.unlock()?;
+            Ok(HardwarePacket{time_100ns:time,annex_b})
+        }
+    }
+    /// Wait for input credit; collect preceding output events, then submit one
+    /// frame. The event wait is bounded; driver calls themselves may block.
+    pub fn encode(&mut self,nv12:&[u8])->Result<Vec<HardwarePacket>>{
+        if self.failed||nv12.len()!=self.settings.frame_bytes()? as usize{return Err(Error::from_hresult(E_INVALIDARG))}
+        let result=self.encode_inner(nv12);
+        if result.is_err(){self.failed=true}
+        result
+    }
+    fn encode_inner(&mut self,nv12:&[u8])->Result<Vec<HardwarePacket>>{
+        let deadline=Instant::now()+Duration::from_secs(3);
+        let mut out=Vec::new();
+        while self.credits==0{
+            let event=self.event(deadline)?;
+            if event==METransformNeedInput.0 as u32{self.credits=1}
+            else if event==METransformHaveOutput.0 as u32{
+                out.push(self.one_output()?);
+                if out.len()>256{return Err(Error::from_hresult(E_FAIL))}
+            }
+        }
+        let next=self.index.checked_add(1).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let start=self.settings.boundary(self.index)?;
+        let sample=create_sample(nv12,start,self.settings.boundary(next)?-start)?;
+        // SAFETY: one NeedInput credit has been received for this stream.
+        unsafe{self.transform.ProcessInput(0,&sample,0)?;}
+        self.credits-=1;self.index=next;
+        Ok(out)
+    }
+    pub fn finish(self)->Result<Vec<HardwarePacket>>{
+        if self.failed{return Err(Error::from_hresult(E_FAIL))}
+        // SAFETY: configured async transform; no concurrent input.
+        unsafe{
+            self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0)?;
+            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)?;
+        }
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let mut out=Vec::new();
+        loop{
+            let event=self.event(deadline)?;
+            if event==METransformDrainComplete.0 as u32{return Ok(out)}
+            if event==METransformHaveOutput.0 as u32{
+                out.push(self.one_output()?);
+                if out.len()>256{return Err(Error::from_hresult(E_FAIL))}
+            }
+        }
+    }
+}
+impl Drop for HardwareEncoder{
+    fn drop(&mut self){
+        // SAFETY: all resources still live; the activation guard shuts down after interfaces drop.
+        unsafe{
+            let _=self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);
+            let _=self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);
+        }
+    }
+}
