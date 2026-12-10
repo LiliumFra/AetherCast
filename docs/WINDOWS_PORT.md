@@ -186,13 +186,49 @@ Five new portable tests cover mixing saturation/layout, resampling packet indepe
 
 References: [MFTEnumEx and ownership](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex), [Windows enumeration sample](https://github.com/microsoft/Windows.UI.Composition-Win32-Samples/blob/master/cpp/ScreenCaptureforHWND/ScreenCaptureforHWND/Win32WindowEnumeration.h), [windows-rs 0.62.2 EnumWindows](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/WindowsAndMessaging/fn.EnumWindows.html), [linear interpolation limitations](https://www.dsprelated.com/freebooks/pasp/Linear_Interpolation_Resampling.html).
 
+## Phase 11: native Windows video, multi-endpoint audio and recovery (experimental)
+
+The six Phase 10 follow-ups are implemented as code, but have not been compiled or validated.
+
+| Component | Implemented contract | Remaining validation / limitations |
+| --- | --- | --- |
+| `window_capture.rs` | WGC capture of an explicitly selected HWND and process; free-threaded frame pool, resize recreation, closed event, owned BGRA copy and default Windows capture indicator | Interactive Windows 10/11, protected/minimized windows, DPI, driver behavior; no desktop fallback |
+| `gpu_video.rs` (conversion) | D3D11 video processor RGB full-range BT.709 to studio-range NV12, format and color-space capability checks, native surface output | Verify pixels against CPU reference; allocation and processor reuse/performance not yet optimized |
+| `gpu_video.rs` (composition) | Native video processor with same-device layers, destination rectangles, scaling and global alpha, driver capability checks | Same-sized input textures, in-bounds rectangles, no per-pixel alpha guarantee, no scene editor or cross-device import |
+| `hardware_encoder.rs` | Explicit registered H.264 CLSID activation, asynchronous MFT input/output/drain events, CPU NV12 or same-device DXGI surfaces via device manager | Requires a compatible physical driver; rejects ambiguous CLSIDs, unsupported stream IDs and non-D3D-aware MFTs; HEVC/AV1 and direct vendor SDKs remain pending |
+| `live_mix.rs` | Up to eight explicitly selected WASAPI devices, mono/stereo at 48 kHz, QPC-relative gap fill, bounded queues, independent gain and configurable output delay | Real endpoint drift, event-driven capture, resampling other device rates, device recovery and latency measurement |
+| `reconnect.rs` | Bounded retry/backoff on typed transient I/O errors; fresh encoder and media epoch after reconnect; no stale packet replay | Fault-injection and end-to-end testing, adaptive bitrate, credential failures, cancellation and independent network worker |
+
+The video path accepts a fresh NV12 surface through MFCreateDXGISurfaceBuffer without explicit CPU mapping; it is not a measured zero-copy guarantee. Hardware encoder output is elementary H.264 and has not yet replaced the software encoder in the RTMP publisher or MP4 recorder. The compositor can process two same-size input textures and scale their destination rectangles; driver capability checks fail explicitly instead of selecting a CPU substitute. D3D11 resources and asynchronous transforms have explicit lifetimes.
+
+The reconnect controller preserves typed EOF/timeout errors in the inherited RTMP client. A two-second buffered-media duration guard complements the existing packet/byte limits. This is latency protection, not adaptive bitrate or a congestion-control algorithm. The multi-endpoint desktop diagnostic uses the existing CPU NV12/software RTMP route and resets the mixer timeline on each successful reconnect.
+
+```powershell
+# Enumerate GPU and hardware encoder candidates only:
+cargo run --locked -p aethercast-windows-platform --example native_video
+# Local window titles (explicit opt-in); then select actual window and GPU indices:
+cargo run --locked -p aethercast-windows-platform --example native_video -- --windows
+cargo run --locked -p aethercast-windows-platform --example native_video -- --window 0 0
+# Native two-layer synthetic composition, NV12 conversion, optional selected MFT:
+cargo run --locked -p aethercast-windows-platform --example native_video -- --gpu 0
+cargo run --locked -p aethercast-windows-platform --example native_video -- --gpu 0 0
+# List devices without recording or sending:
+cargo run --locked -p aethercast-windows-platform --example stream_desktop_multi
+# Explicit local RTMP only, two selected audio endpoints (gain in permille):
+cargo run --locked -p aethercast-windows-platform --example stream_desktop_multi -- 0 10 1935 0:1000 1:500
+```
+
+The hardware diagnostic attempts to encode 30 synthetic surfaces and checks compressed output count and nonempty packets. It does not certify decoding quality or performance. No diagnostic has run. All examples are included in the existing manual compile gate; hardware and capture commands are not executed automatically. New retry tests and the extended interleaver duration test await compilation. No GitHub Actions were dispatched.
+
+References: [WGC frame pool](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool.createfreethreaded), [WGC interop bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/WinRT/Graphics/Capture/struct.IGraphicsCaptureItemInterop.html), [D3D11 video processor](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nn-d3d11-id3d11videocontext), [async MFTs](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts), [DXGI surface buffer](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatedxgisurfacebuffer), [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
-- Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
-- Validate WASAPI capture/loopback on physical devices; integrate reference mixer with aligned live sources, implement bandlimited/adaptive resampling, event-driven capture, clock drift correction and recovery.
-- Validate integrated H.264/AAC MP4 and RTMP publishing; validate inter-track buffering, implement encoder priming handling, D3D11/NV12 surface interop, HEVC and hardware encoder selection.
+- Validate DXGI and Windows Graphics Capture on physical hardware; integrate GPU composition into the production scene graph and design shared/cross-adapter texture ownership.
+- Validate multi-endpoint WASAPI capture and mixer on physical hardware; implement bandlimited/adaptive resampling, event-driven capture, clock drift correction and recovery.
+- Validate integrated H.264/AAC MP4 and RTMP publishing; validate inter-track buffering, implement encoder priming handling, hardware H.264 surface encoding and RTMP integration, HEVC/AV1, vendor-specific selection and adaptive bitrate.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
