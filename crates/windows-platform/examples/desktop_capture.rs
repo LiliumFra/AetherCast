@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use aethercast_windows_platform::graphics::{DesktopCapture, displays};
+    use midulive_windows_platform::graphics::{DesktopCapture, displays};
     let outputs = displays()?;
     for (i, output) in outputs.iter().enumerate() {
         println!("{i}: {output:?}");
