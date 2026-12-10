@@ -109,7 +109,7 @@ mod studio {
                     .child(div().id("stop-record").rounded_md().px_3().py_2().bg(rgb(if running&&!self.stopping{0xb91c1c}else{0x374151}))
                         .child("Stop and save").on_click(cx.listener(|this,_,_,cx|this.stop(cx)))))
                 .child(div().text_sm().child(format!("{} / 300 frames · {}",self.frames,self.status)))
-                .child(div().text_sm().text_color(rgb(0x9ca3af)).child("Keep the window open until Saved or Failed. Closing while recording can leave an incomplete file."))
+                .child(div().text_sm().text_color(rgb(0x9ca3af)).child("Closing during capture requests Stop and save; close again after finalization. Forced process termination can leave an incomplete file."))
                 .child(div().id("capabilities").flex_1().overflow_y_scroll().flex().flex_col().gap_1()
                     .children(self.rows.iter().map(|(label,value)|div().w_full().flex().justify_between().gap_4().bg(rgb(0x1f2937)).rounded_md().p_2()
                         .child(label.clone()).child(div().text_color(rgb(0x93c5fd)).child(value.clone())))))
@@ -124,7 +124,15 @@ mod studio {
                 window_bounds:Some(WindowBounds::Windowed(bounds)),
                 window_min_size:Some(size(px(680.),px(620.))),
                 ..Default::default()
-            },cx,|_,cx|cx.new(Studio::new));
+            },cx,|window,cx|cx.new(|cx|{
+                let weak=cx.weak_entity();
+                window.on_window_should_close(cx,move|_,cx|{
+                    weak.update(cx,|studio,cx|{
+                        if studio.job.is_some(){studio.stop(cx);false}else{true}
+                    }).unwrap_or(true)
+                });
+                Studio::new(cx)
+            }));
             if let Err(error)=result{eprintln!("Could not open studio preview: {error}");cx.quit();return}
             cx.activate(true);
         });
