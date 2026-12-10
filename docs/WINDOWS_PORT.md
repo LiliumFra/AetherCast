@@ -222,14 +222,38 @@ The hardware diagnostic attempts to encode 30 synthetic surfaces and checks comp
 
 References: [WGC frame pool](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool.createfreethreaded), [WGC interop bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/WinRT/Graphics/Capture/struct.IGraphicsCaptureItemInterop.html), [D3D11 video processor](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nn-d3d11-id3d11videocontext), [async MFTs](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts), [DXGI surface buffer](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mfcreatedxgisurfacebuffer), [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream).
 
+## Phase 12: camera/file sources and hardware RTMP integration (experimental)
+
+- `video_source.rs` enumerates video capture devices without activating them, opens a selected symbolic link, or opens an explicitly chosen existing filesystem file through a read-only MF byte stream. The source reader selects only video, requests NV12 and allows advanced video processing when needed. It returns owned frames with original 100 ns timestamps, negotiated dimensions, rational frame rate, and available matrix/range metadata. A type change refreshes format metadata. Padded or incompatible linear buffers are rejected; 2D buffers use contiguous copy. Device shutdown follows reader release.
+- `stream.rs` preserves the software constructor and adds explicit hardware selection through `connect_hardware`. The encoder accepts CPU NV12 or same-device surfaces, validates the negotiated Annex B sequence header when available, and reuses the baseline AVC packetizer and bounded A/V interleaver. Unsupported profiles, reordering, or incompatible hardware fail explicitly; no implicit software fallback.
+- `stream_hardware.rs` exercises synthetic GPU composition, fresh NV12 surfaces, hardware H.264 and AAC through localhost RTMP.
+- `stream_window_hardware.rs` connects an explicitly selected WGC window to GPU NV12 conversion, hardware H.264 and localhost RTMP, video-only. A resize or closure ends the diagnostic rather than implicitly capturing the desktop. Fresh output surfaces prevent reuse while the asynchronous MFT retains samples.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --example media_source
+cargo run --locked -p aethercast-windows-platform --example media_source -- --camera 0
+cargo run --locked -p aethercast-windows-platform --example media_source -- --file input.mp4
+cargo run --locked -p aethercast-windows-platform --example stream_hardware
+# With a separately started local RTMP server and valid selected GPU/MFT indices:
+cargo run --locked -p aethercast-windows-platform --example stream_hardware -- 0 0 10 1935
+cargo run --locked -p aethercast-windows-platform --example stream_window_hardware -- --windows
+cargo run --locked -p aethercast-windows-platform --example stream_window_hardware -- 0 0 0 10 1935
+```
+
+A new integration test creates a 30-frame MP4 and reads it through the actual VideoSource implementation, checking packed NV12 length, monotonic timestamps and stable EOS. Temporary files are deleted. No Actions or physical-device tests ran.
+
+Limitations: camera/file reads are synchronous and may block on a driver. These sources are not yet wired into the production scene graph, have no playback scheduling/seek, no file audio, and no verified color management or camera-mode selection. Hardware RTMP is experimental, Baseline Annex B only, with no dynamic format changes or verified decoder playback. Hardware reconnect and adaptive bitrate remain pending. WGC hardware stream currently video-only. All capture/stream diagnostics are explicit opt-in, and stream examples target only localhost. Existing manual CI builds all examples.
+
+References: [MF capture](https://learn.microsoft.com/en-us/windows/win32/medfound/audio-video-capture-in-media-foundation), [source reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader), [advanced video processing](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-source-reader-enable-advanced-video-processing), [Annex B sequence header](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-mt-mpeg-sequence-header-attribute).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Validate DXGI and Windows Graphics Capture on physical hardware; integrate GPU composition into the production scene graph and design shared/cross-adapter texture ownership.
 - Validate multi-endpoint WASAPI capture and mixer on physical hardware; implement bandlimited/adaptive resampling, event-driven capture, clock drift correction and recovery.
-- Validate integrated H.264/AAC MP4 and RTMP publishing; validate inter-track buffering, implement encoder priming handling, hardware H.264 surface encoding and RTMP integration, HEVC/AV1, vendor-specific selection and adaptive bitrate.
-- Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
+- Validate integrated H.264/AAC MP4 and RTMP publishing; validate inter-track buffering, implement encoder priming handling, validate hardware H.264 surface encoding and RTMP integration, implement HEVC/AV1, vendor-specific selection and adaptive bitrate.
+- Validate native camera/file sources; add playback scheduling, file audio, camera mode selection, scene integration, shared textures and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
 - Replace name/icon/bundle identifiers and preserve required attribution before distribution. Original-branded release publication is now gated to upstream; a separate verified AetherCast release pipeline remains required.
