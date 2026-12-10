@@ -47,7 +47,7 @@ The Windows CI job runs both commands. Compilation and diagnostic execution pass
 
 The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. The WARP test passed on Windows CI. The integration review replaced the DXGI adapter reference conversion with explicit deref coercion, matching the binding inheritance.
 
-CI now runs development checks on pull requests and main pushes, rather than duplicate push and PR workflows that cancel one another. See the [D3D11CreateDevice binding](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html), [CreateTexture2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d) and [resource usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage).
+CI is now manual only, at the repository owner's request; automatic push and pull-request triggers are disabled until the Windows implementation is complete. See the [D3D11CreateDevice binding](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html), [CreateTexture2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d) and [resource usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage).
 
 ## Integration verification
 
@@ -73,7 +73,7 @@ The example never saves or sends images. CI enumerates outputs only; actual acqu
 
 The previous DXGI revision passed Windows and Linux CI ([run 48463803476](https://github.com/LiliumFra/AetherCast/actions/runs/48463803476)); this verifies compilation and output enumeration, not interactive capture.
 
-`audio.rs` enumerates active capture and render endpoints, opens only an explicitly selected endpoint in shared mode, and reads native packets from microphone or render-loopback capture. COM initialization, task memory, packet release and stream teardown are managed by ownership guards. Sessions are confined to their opening thread. Packets retain the native mix-format descriptor, frame count, discontinuity and timestamp validity. Silent packets carry an empty payload and a frame count, not synthetic PCM. The mixer must decode the format and synthesize silence. There is no resampling, mixing, AAC encoding, automatic reconnect or low-latency event-driven worker yet.
+`audio.rs` enumerates active capture and render endpoints, opens only an explicitly selected endpoint in shared mode, and reads native packets from microphone or render-loopback capture. COM initialization, task memory, packet release and stream teardown are managed by ownership guards. Sessions are confined to their opening thread. Packets retain the native mix-format descriptor, frame count, discontinuity and timestamp validity. Silent packets carry an empty payload and a frame count, not synthetic PCM. The mixer must decode the format and synthesize silence. The later recorder accepts AAC-compatible PCM16 via a format converter. Resampling, multiple-source mixing, automatic reconnect and low-latency event-driven workers remain pending.
 
 `clock.rs` converts positive DXGI QPC ticks to 100 ns units using a cached frequency and 128-bit arithmetic, matching the WASAPI clock domain. Tests cover fractional frequency, 24-hour timestamps, invalid video timestamps and the real monotonic counter. This is a shared time domain, not yet an A/V drift correction algorithm.
 
@@ -89,7 +89,7 @@ References: [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/cor
 
 ## Phase 6: native H.264 MP4 recording (experimental)
 
-`recording.rs` implements a thread-confined Media Foundation sink writer with tightly packed NV12 input, H.264 output and a local MP4 container. COM and Media Foundation startup/shutdown are balanced by ownership guards. Frame size, dimensions, bitrate and rate are validated. Each frame timestamp is derived from its index in 100 ns units, without accumulating rounded durations. Buffer lock/unlock is balanced, errors propagate, and finalization is explicit. Hardware transforms may be permitted by configuration, but selection and performance are not certified. The initial path copies CPU NV12 bytes into an MF buffer; it does not yet accept D3D textures, provide AAC, or output encoded elementary-stream packets to RTMP.
+`recording.rs` implements a thread-confined Media Foundation sink writer with tightly packed NV12 input, H.264 output and a local MP4 container. COM and Media Foundation startup/shutdown are balanced by ownership guards. Frame size, dimensions, bitrate and rate are validated. Each frame timestamp is derived from its index in 100 ns units, without accumulating rounded durations. Buffer lock/unlock is balanced, errors propagate, and finalization is explicit. Hardware transforms may be permitted by configuration, but selection and performance are not certified. The initial path copies CPU NV12 bytes into an MF buffer; it does not accept D3D textures directly or output encoded elementary-stream packets to RTMP. An optional AAC track is now implemented separately below.
 
 Run on Windows:
 
@@ -97,17 +97,42 @@ Run on Windows:
 cargo test --locked -p aethercast-windows-platform native_h264_mp4_round_trip_decodes_all_frames -- --nocapture
 ```
 
-The new test creates a temporary MP4 with 30 synthetic 320×240 NV12 frames, verifies H.264 stream metadata and decodes all 30 frames via the native source reader; temporary files are removed on test exit. This revision's test result is pending. Media Foundation and its H.264 codec must be available; Windows N editions may require the Media Feature Pack. Existing files are rejected by a preflight check, not an atomic reservation. Use a private output directory. A failed or interrupted recording can leave an incomplete file; crash-resilient recording remains future work.
+The new test creates a temporary MP4 with 30 synthetic 320×240 NV12 frames, verifies H.264 stream metadata and decodes all 30 frames via the native source reader; temporary files are removed on test exit. The H.264-only test passed in run 48466142142, before the subsequent AAC and capture integration changes. Media Foundation and its H.264 codec must be available; Windows N editions may require the Media Feature Pack. Existing files are rejected by a preflight check, not an atomic reservation. Use a private output directory. A failed or interrupted recording can leave an incomplete file; crash-resilient recording remains future work.
 
 References: [sink writer tutorial](https://learn.microsoft.com/en-us/windows/win32/medfound/tutorial--using-the-sink-writer-to-encode-video), [H.264 input formats](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder), [windows-rs 0.62.2 sink writer](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFSinkWriter.html), [source reader](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFSourceReader.html).
+
+## Phase 7: integrated monitor recording with optional AAC (experimental)
+
+The Windows job in [run 48466142142](https://github.com/LiliumFra/AetherCast/actions/runs/48466142142) passed 16 portable and 5 native tests, including the 30-frame H.264 MP4 decode round trip. The inherited macOS app had 267 passing, one failing and nine ignored tests: GPU telemetry was unavailable on the virtual runner. The test now checks the no-telemetry contract while retaining the strict physical-hardware mode `AETHERCAST_REQUIRE_GPU_TELEMETRY=1`. These corrections and all Phase 7 changes have not been compiled or tested.
+
+- `src/pixel_conversion.rs`: shared reference BGRA8-to-NV12 converter with BT.709 limited-range coefficients, 2×2 chroma averaging, row-pitch validation and reusable output storage.
+- `graphics.rs`: staging readback with automatic unmapping; this performs a GPU-to-CPU transfer, not zero-copy. No claim of real-time performance.
+- `audio.rs`: native PCM8/16/24/32 and IEEE float32 normalization to PCM16 for mono/stereo, including supported WAVEFORMATEXTENSIBLE subtypes, silent packets and malformed-length checks.
+- `recording.rs`: optional AAC-LC audio track at 44.1 or 48 kHz, explicit input sample count, and color metadata; H.264-only API preserved.
+- `examples/record_desktop.rs`: explicit monitor selection, optional one WASAPI endpoint, a fixed 30-fps recording grid, QPC-relative audio trimming/gap filling, a bounded duration and lag guard. No adaptive resampling, multi-source mixing or verified A/V synchronization. Use an SDR, non-rotated monitor; HDR is not automatically detected. The cursor may be absent; capture stops if the size changes. Errors can leave incomplete output files.
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --example record_desktop
+# Select listed monitor and optionally one listed audio endpoint:
+cargo run --locked -p aethercast-windows-platform --example record_desktop -- 0 capture.mp4 10
+cargo run --locked -p aethercast-windows-platform --example record_desktop -- 0 capture-audio.mp4 10 0
+```
+
+The command writes locally only after explicit monitor selection and output path. It never uploads media. The two new color tests, PCM conversion test and H.264/AAC round-trip test are staged for final manual CI. Windows physical-device testing is mandatory before a supported release.
+
+### Validation policy during integration
+
+Both inherited workflows use `workflow_dispatch` only. Do not start or rerun Actions during incremental implementation. Once the full port is implemented and statically reviewed, run the manual Portable core workflow, fix all failures, and run physical device and end-to-end acceptance tests. Do not release until all applicable gates pass. The repository's main branch remains experimental.
+
+References: [staging texture usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage), [Map binding 0.62.2](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/struct.ID3D11DeviceContext.html), [AAC encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/aac-encoder), [WAVEFORMATEXTENSIBLE](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible).
 
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
-- Validate WASAPI capture/loopback on physical devices; implement mixer, format conversion, event-driven capture, clock drift correction and recovery.
-- Validate native MP4 round trip; implement D3D11/NV12 surface interop, H.264 elementary stream extraction for RTMP, AAC, HEVC and hardware encoder selection.
+- Validate WASAPI capture/loopback on physical devices; implement mixer, adaptive resampling, event-driven capture, clock drift correction and recovery.
+- Validate integrated H.264/AAC MP4; implement D3D11/NV12 surface interop, H.264/AAC elementary-stream output for RTMP, HEVC and hardware encoder selection.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
