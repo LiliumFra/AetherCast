@@ -41,6 +41,14 @@ cargo run --locked -p aethercast-windows-platform --example gpu_probe
 
 The Windows CI job runs both commands. Compilation and physical GPU verification of this new module are pending. See [DXGI enumeration](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1) and [windows-rs D3D11 bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html).
 
+## Phase 3: owned D3D11 resources
+
+`crates/windows-platform/src/graphics.rs` adds a safe resource boundary around owned COM device and texture interfaces. A specific adapter is selected by its current LUID, with an explicit WARP software path for headless diagnostics. The device requires D3D feature level 11.0 or 11.1. BGRA textures are single-sample, GPU-default usage, render-target and shader-resource capable, with no CPU access flags or cross-device sharing. Allocation rejects zero and oversized dimensions, and native errors propagate. The immediate context is intentionally not exposed until its synchronization contract is designed.
+
+The WARP smoke test allocates a 64×48 native texture, reads back its descriptor dimensions, and rejects invalid sizes. This does not verify image contents, screen capture, GPU compositing, hardware acceleration or encoder interoperability. Compilation and execution of this new test remain pending.
+
+CI now runs development checks on pull requests and main pushes, rather than duplicate push and PR workflows that cancel one another. See the [D3D11CreateDevice binding](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html), [CreateTexture2D](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11device-createtexture2d) and [resource usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
