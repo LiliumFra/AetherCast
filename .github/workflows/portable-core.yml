@@ -33,6 +33,9 @@ jobs:
       - name: Windows native GPU diagnostic
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example gpu_probe
+      - name: Enumerate desktop outputs (no capture)
+        if: runner.os == 'Windows'
+        run: cargo run --locked -p aethercast-windows-platform --example desktop_capture
   macos-regression:
     runs-on: macos-15
     timeout-minutes: 60
