@@ -2,13 +2,13 @@
 //! Opt-in SDR monitor -> NV12 -> H.264 MP4 diagnostic, not a live studio.
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use aethercast_windows_platform::{
+    use midulive_windows_platform::{
         audio::{AudioCapture, Pcm16Converter, endpoints},
         clock::QpcClock,
         graphics::{DesktopCapture, displays},
         recording::{AudioSettings, Mp4Recorder, VideoSettings},
     };
-    use aethercast_portable_core::audio_timeline::packet_span;
+    use midulive_portable_core::audio_timeline::packet_span;
     use std::{path::PathBuf, time::{Duration, Instant}};
     let mut args = std::env::args_os().skip(1);
     let outputs = displays()?;
