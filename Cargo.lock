@@ -128,6 +128,7 @@ name = "aethercast-windows-platform"
 version = "0.1.0"
 dependencies = [
  "aethercast-portable-core",
+ "gpui-kit",
  "windows 0.62.2",
 ]
 
