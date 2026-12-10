@@ -127,6 +127,7 @@ dependencies = [
 name = "aethercast-windows-platform"
 version = "0.1.0"
 dependencies = [
+ "aethercast-portable-core",
  "windows 0.62.2",
 ]
 
