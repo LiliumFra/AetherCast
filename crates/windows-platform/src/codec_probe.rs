@@ -23,8 +23,7 @@ impl Drop for ActivationArray{
         }
     }
 }
-pub fn hardware_encoders(codec:Codec)->Result<Vec<EncoderCandidate>>{
-    let _runtime=MediaRuntime::new()?;
+pub(crate) fn hardware_activations(codec:Codec)->Result<Vec<IMFActivate>>{
     let subtype=match codec{Codec::H264=>MFVideoFormat_H264,Codec::Hevc=>MFVideoFormat_HEVC,Codec::Av1=>MFVideoFormat_AV1};
     let input=MFT_REGISTER_TYPE_INFO{guidMajorType:MFMediaType_Video,guidSubtype:MFVideoFormat_NV12};
     let output=MFT_REGISTER_TYPE_INFO{guidMajorType:MFMediaType_Video,guidSubtype:subtype};
@@ -35,11 +34,15 @@ pub fn hardware_encoders(codec:Codec)->Result<Vec<EncoderCandidate>>{
     let array=ActivationArray{ptr,count};
     if count==0{return Ok(Vec::new())}
     if ptr.is_null(){return Err(Error::from_hresult(E_POINTER))}
-    let mut result=Vec::new();
-    // SAFETY: array guard retains all returned initialized interface slots.
+    // SAFETY: guard owns initialized slots. Clone COM references before freeing the array.
     let slots=unsafe{std::slice::from_raw_parts(array.ptr,count as usize)};
-    for slot in slots{
-        let activation=slot.as_ref().ok_or_else(||Error::from_hresult(E_POINTER))?;
+    slots.iter().map(|slot|slot.clone().ok_or_else(||Error::from_hresult(E_POINTER))).collect()
+}
+pub fn hardware_encoders(codec:Codec)->Result<Vec<EncoderCandidate>>{
+    let _runtime=MediaRuntime::new()?;
+    let slots=hardware_activations(codec)?;
+    let mut result=Vec::new();
+    for activation in &slots{
         // SAFETY: activation is alive; bound string length before allocating.
         let (name,clsid)=unsafe{
             let name=activation.GetStringLength(&MFT_FRIENDLY_NAME_Attribute).ok().filter(|n|*n<=4096).and_then(|n|{
