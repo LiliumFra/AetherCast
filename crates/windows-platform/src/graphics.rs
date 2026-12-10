@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
@@ -35,10 +35,17 @@ pub struct BgraTexture {
 impl GraphicsDevice {
     /// Open precisely the requested adapter; a stale LUID is an error.
     pub fn open(luid: u64) -> Result<Self> {
+        Self::open_inner(luid,false)
+    }
+
+    /// Require video interfaces on the selected adapter for the MF/D3D path.
+    pub fn open_video(luid:u64)->Result<Self>{Self::open_inner(luid,true)}
+
+    fn open_inner(luid:u64,video:bool)->Result<Self>{
         for adapter in enumerate()? {
             if describe(&adapter)?.luid == luid {
                 let base: &IDXGIAdapter = &adapter;
-                return Self::create(Some(base), D3D_DRIVER_TYPE_UNKNOWN, Some(luid));
+                return Self::create(Some(base), D3D_DRIVER_TYPE_UNKNOWN, Some(luid),video);
             }
         }
         Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
@@ -46,13 +53,14 @@ impl GraphicsDevice {
 
     /// Explicit software device for tests and diagnostics on headless machines.
     pub fn warp() -> Result<Self> {
-        Self::create(None, D3D_DRIVER_TYPE_WARP, None)
+        Self::create(None, D3D_DRIVER_TYPE_WARP, None,false)
     }
 
-    fn create(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE, luid: Option<u64>) -> Result<Self> {
+    fn create(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE, luid: Option<u64>,video:bool) -> Result<Self> {
         let mut device = None;
         let mut level = D3D_FEATURE_LEVEL::default();
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let flags=if video{D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT}else{D3D11_CREATE_DEVICE_BGRA_SUPPORT};
         // SAFETY: adapter is owned by the caller for the duration of this call;
         // UNKNOWN is paired with an adapter, WARP with none. Outputs and feature
         // level slice are initialized, valid, and live throughout the call.
@@ -61,7 +69,7 @@ impl GraphicsDevice {
                 adapter,
                 driver,
                 Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 Some(&levels),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -234,7 +242,12 @@ impl DesktopCapture {
     /// Start capture only for an explicitly selected, still-present display.
     /// This captures a monitor, not a window; pointer shapes and rotation
     /// correction are not yet composited.
-    pub fn open(selected: &DisplayInfo) -> Result<Self> {
+    pub fn open(selected: &DisplayInfo) -> Result<Self> {Self::open_inner(selected,false)}
+
+    /// Explicit video-capable device for GPU conversion.
+    pub fn open_video(selected:&DisplayInfo)->Result<Self>{Self::open_inner(selected,true)}
+
+    fn open_inner(selected:&DisplayInfo,video:bool)->Result<Self>{
         for adapter in enumerate()? {
             if describe(&adapter)?.luid != selected.adapter_luid {
                 continue;
@@ -250,7 +263,7 @@ impl DesktopCapture {
             }
             let output: IDXGIOutput1 = output.cast()?;
             let graphics = GraphicsDevice::create(
-                Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, Some(selected.adapter_luid)
+                Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, Some(selected.adapter_luid),video
             )?;
             // SAFETY: the D3D device was created on the exact output adapter.
             let duplication = unsafe { output.DuplicateOutput(&graphics.device)? };
