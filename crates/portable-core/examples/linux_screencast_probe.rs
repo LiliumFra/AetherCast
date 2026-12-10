@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Inspect an already-running ScreenCast portal without starting a session.
+#[cfg(any(target_os = "linux", test))]
+mod model {
+    pub fn source_types(line: &[u8]) -> Option<u32> {
+        let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
+        if fields.next()? != "v" || fields.next()? != "u" {
+            return None;
+        }
+        let bits = fields.next()?;
+        if fields.next().is_some() || !bits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        bits.parse().ok()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Sources {
+        pub monitor: bool,
+        pub window: bool,
+        pub virtual_monitor: bool,
+        pub unknown_bits: u32,
+    }
+
+    impl From<u32> for Sources {
+        fn from(bits: u32) -> Self {
+            Self {
+                monitor: bits & 1 != 0,
+                window: bits & 2 != 0,
+                virtual_monitor: bits & 4 != 0,
+                unknown_bits: bits & !7,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn distinguishes_zero_and_known_bits() {
+            let zero = Sources::from(source_types(b"v u 0\n").unwrap());
+            assert_eq!(
+                (zero.monitor, zero.window, zero.virtual_monitor),
+                (false, false, false)
+            );
+            let some = Sources::from(source_types(b"v u 5\n").unwrap());
+            assert_eq!(
+                (some.monitor, some.window, some.virtual_monitor),
+                (true, false, true)
+            );
+        }
+
+        #[test]
+        fn preserves_unknown_flags_without_guessing_capabilities() {
+            let s = Sources::from(source_types(b"v u 10").unwrap());
+            assert_eq!(
+                s,
+                Sources {
+                    monitor: false,
+                    window: true,
+                    virtual_monitor: false,
+                    unknown_bits: 8
+                }
+            );
+        }
+
+        #[test]
+        fn rejects_wrong_types_and_malformed_responses() {
+            for bad in [
+                b"v i 1".as_slice(),
+                b"u 1",
+                b"v u 1 extra",
+                b"v u -1",
+                b"v u +1",
+                b"v u 4294967296",
+                b"u",
+                b"",
+            ] {
+                assert_eq!(source_types(bad), None);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    use std::process::{Command, ExitCode, Stdio};
+    let output = Command::new("busctl")
+        .args([
+            "--user",
+            "--auto-start=no",
+            "--timeout=2s",
+            "--no-pager",
+            "--allow-interactive-authorization=no",
+            "call",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            "org.freedesktop.portal.ScreenCast",
+            "AvailableSourceTypes",
+        ])
+        .stdin(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        eprintln!("ScreenCast not verified: busctl could not be launched.");
+        return ExitCode::FAILURE;
+    };
+    if !output.status.success() {
+        eprintln!(
+            "ScreenCast not verified: user bus or running portal unavailable, or property refused."
+        );
+        return ExitCode::FAILURE;
+    }
+    let Some(bits) = model::source_types(&output.stdout) else {
+        eprintln!("ScreenCast not verified: unexpected property response.");
+        return ExitCode::FAILURE;
+    };
+    let sources = model::Sources::from(bits);
+    println!(
+        "Advertised sources: monitor={}, window={}, virtual={}, unknown_bits={:#x}.",
+        sources.monitor, sources.window, sources.virtual_monitor, sources.unknown_bits
+    );
+    println!("Consent, PipeWire availability, and capture were not tested.");
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("ScreenCast portal diagnostics are Linux-only.");
+    std::process::ExitCode::FAILURE
+}

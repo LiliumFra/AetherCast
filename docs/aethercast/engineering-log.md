@@ -35,3 +35,31 @@ and was not modified.
 Next: compare Windows integration and community diffs, then cross-check
 the GPUI target. For Linux, add a ScreenCast property probe on the user
 bus before implementing consent/session handling and PipeWire frames.
+
+## 2026-12-10 19:00 UTC: inspect ScreenCast capabilities without capture
+
+The Linux diagnostic calls D-Bus Properties.Get for AvailableSourceTypes
+through busctl on the current user's bus. It disables activation and
+interactive authorization, uses a two-second call timeout, and never calls
+CreateSession, Start, or PipeWire. Missing or malformed replies are reported
+as unverified, not as an empty set of capabilities. Unknown bits are
+reported without assigning capabilities to them.
+
+```sh
+cargo run --locked -p aethercast-portable-core --example linux_screencast_probe
+```
+
+References: [ScreenCast property and bitmask](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html)
+and [busctl call options](https://www.freedesktop.org/software/systemd/man/latest/busctl.html).
+Linux: check, build, Clippy and 32 tests passed; rustfmt passed on this
+example. The fixture process verified the request arguments and a variant
+reply. A real call on this host could not reach a portal and returned
+unverified. Real desktop permissions, PipeWire, and capture remain untested.
+
+Rechecked original `83b84b8` (version bump), Jonathan `c2d4ad9` (reviewed
+Windows Ctrl bindings and configurable Twitch client), Rodrigo `ca7e277`
+(platform-dependent assertions). No upstream code imported. Windows GNU
+cross-check installed the Rust target but stopped in aws-lc-sys because the
+MinGW C compiler is missing. No Windows UI, hardware, or macOS runtime
+was tested. Next: obtain a verified user-space cross-toolchain or Windows
+runner; exercise the portal on a real Wayland desktop with explicit consent.
