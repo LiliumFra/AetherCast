@@ -1,6 +1,4 @@
-# AetherCast — inherited macOS guide
-
-> Reference for the original macOS application. Windows shortcuts, hardware and installation instructions are not yet available; branding in existing screenshots, paths and dialogs is legacy. Follow the [port status](WINDOWS_PORT.md) for verified compatibility.
+# Midulive guide
 
 ## Getting started
 
