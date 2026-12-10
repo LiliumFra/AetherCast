@@ -27,6 +27,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
     let mut stereo=Vec::with_capacity(1470);
     let mut resampled=Vec::with_capacity(1600);
     let mut upsampler=Upsampler::new(44_100,48_000).map_err(|e|format!("{e:?}"))?;
+    let label=aethercast_windows_platform::overlay::text("AetherCast · Test",280,32,20.0,true,0xffffff,Some(0x202030))?;
     let start=Instant::now();
     for index in 0..u64::from(seconds)*30 {
         let tick=start+Duration::from_nanos(index*1_000_000_000/30);
@@ -41,6 +42,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
         let layers=[
             Layer{bgra:&source,width:320,height:240,stride:1280,x:0,y:0,target_width:320,target_height:240,opacity:255},
             Layer{bgra:&marker,width:1,height:1,stride:4,x:(index%280) as i32,y:100,target_width:40,target_height:40,opacity:200},
+            label.layer(20,10,280,32,255),
         ];
         compose(320,240,[0,0,0],&layers,&mut canvas).map_err(|e|format!("{e:?}"))?;
         bgra_to_nv12(320,240,1280,&canvas,&mut frame).map_err(|e|format!("{e:?}"))?;
