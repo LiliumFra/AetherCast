@@ -217,6 +217,7 @@ pub struct DesktopCapture {
     graphics: GraphicsDevice,
     cached: Option<BgraTexture>,
     staging: Option<ID3D11Texture2D>,
+    readback_bgra: Vec<u8>,
     // Keep the session and context confined to their creation thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -255,7 +256,7 @@ impl DesktopCapture {
             let duplication = unsafe { output.DuplicateOutput(&graphics.device)? };
             // SAFETY: owned live device; no external context access.
             let context = unsafe { graphics.device.GetImmediateContext()? };
-            return Ok(Self { duplication, context, graphics, cached: None, staging: None, _thread: Default::default() });
+            return Ok(Self { duplication, context, graphics, cached: None, staging: None, readback_bgra: Vec::new(), _thread: Default::default() });
         }
         Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
     }
@@ -359,11 +360,21 @@ impl DesktopCapture {
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         if mapped.pData.is_null() || stride < row { return Err(Error::from_hresult(E_POINTER)); }
-        // SAFETY: D3D11 provides h rows with RowPitch bytes for a mapped BGRA
-        // texture; omit any padding after the last row. Map guard remains live.
-        let bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
+        // Read initialized pixel bytes only. Driver row padding may be
+        // uninitialized and must never be exposed as a Rust &[u8].
+        self.readback_bgra.resize(row*h,0);
+        for y in 0..h {
+            let offset = y*stride;
+            debug_assert!(offset+row <= len);
+            // SAFETY: mapped BGRA subresource remains live through _map;
+            // checked RowPitch arithmetic bounds the active pixel bytes.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(offset),row)
+            };
+            self.readback_bgra[y*row..(y+1)*row].copy_from_slice(pixels);
+        }
         output.resize(w*h*3/2, 0);
-        crate::pixel_conversion::bgra_to_nv12(w,h,stride,bytes,output)
+        crate::pixel_conversion::bgra_to_nv12(w,h,row,&self.readback_bgra,output)
             .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         Ok((width,height))
     }
