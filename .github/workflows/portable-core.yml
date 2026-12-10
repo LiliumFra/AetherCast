@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: portable-core-${{ github.event.pull_request.number || github.ref_name }}
+  group: portable-core-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p aethercast-portable-core
-      - name: Windows native DXGI tests
+      - name: Windows native multimedia tests
         if: runner.os == 'Windows'
         run: cargo test --locked -p aethercast-windows-platform
       - name: Windows native GPU diagnostic
@@ -32,6 +32,9 @@ jobs:
       - name: Enumerate desktop outputs (no capture)
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example desktop_capture
+      - name: Compile integrated recording diagnostic (no recording)
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p aethercast-windows-platform --example record_desktop
       - name: Enumerate audio endpoints (no recording)
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example audio_capture
