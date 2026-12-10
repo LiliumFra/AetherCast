@@ -26,7 +26,7 @@ impl RecordingOptions{
             return Err(failure("invalid recording parameters"))
         }
         for (i,(endpoint,gain)) in self.audio.iter().enumerate(){
-            if endpoint.id.is_empty()||*gain>4000||self.audio[..i].iter().any(|(e,_)|e.id==endpoint.id){
+            if endpoint.id.is_empty()||endpoint.id.contains('\0')||*gain>4000||self.audio[..i].iter().any(|(e,_)|e.id==endpoint.id){
                 return Err(failure("invalid or duplicate audio endpoint"))
             }
         }
@@ -133,8 +133,13 @@ fn record(selected:DisplayInfo,directory:PathBuf,options:RecordingOptions,stop:&
             let target=audio_limit(written,options.fps);
             let deadline=Instant::now()+Duration::from_millis(500);
             while writer.audio_frames_written()<target{
+                if Instant::now()>=deadline{
+                    // Try to salvage the already-written tracks without
+                    // reporting successful completion of the requested job.
+                    writer.finish()?;
+                    return Err("audio tail deadline exceeded; partial recording finalized".into())
+                }
                 if mixer.poll(target,&mut pcm)?>0{writer.write_pcm16(&pcm)?;}
-                else if Instant::now()>=deadline{return Err("audio tail did not arrive before deadline".into())}
                 else{thread::sleep(Duration::from_millis(5))}
             }
             mix_stats=Some(mixer.stats());
