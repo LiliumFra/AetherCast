@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         recording::{AudioSettings, VideoSettings},
         stream::VideoPublisher,
     };
+    use aethercast_portable_core::audio_timeline::packet_span;
     use std::time::{Duration, Instant};
     let mut args = std::env::args_os().skip(1);
     let outputs = displays()?;
@@ -78,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if index > 0 {
             if capture.next_frame(0)?.is_some() {
                 if capture.read_latest_nv12(&mut frame)? != (width,height) {
-                    return Err("monitor size changed; stop and retry recording".into());
+                    return Err("monitor size changed; stop and retry publishing".into());
                 }
                 updates += 1;
             } else { repeats += 1; }
@@ -91,16 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Some(packet) = capture.next_packet()? else { break };
                 discontinuities += u64::from(packet.discontinuity);
                 let Some(qpc) = packet.qpc_100ns else { lost_timestamps += 1; continue };
-                // Signed arithmetic trims samples captured before the video origin.
-                let delta = i128::from(qpc)-i128::from(origin);
-                let position = (delta*i128::from(config.sample_rate)).div_euclid(10_000_000);
-                let end = (position+i128::from(packet.frames)).clamp(0,i128::from(limit)) as u64;
-                let begin = position.max(i128::from(writer.audio_input_frames())).clamp(0,i128::from(limit)) as u64;
-                if end <= begin { continue; }
+                let Some(span)=packet_span(origin,qpc,config.sample_rate,packet.frames,writer.audio_input_frames(),limit) else {continue};
                 converter.convert(&packet,&mut audio_data)?;
-                pad_audio(&mut writer,begin,align)?;
-                let offset = usize::try_from(i128::from(begin)-position)?*align;
-                let length = (end-begin) as usize*align;
+                pad_audio(&mut writer,span.begin,align)?;
+                let offset=span.skip as usize*align;
+                let length=span.frames as usize*align;
                 writer.publish_pcm16(audio_data.get(offset..offset+length).ok_or("audio packet layout mismatch")?)?;
             }
             // Bound lag while leaving 200 ms for delayed packets.
