@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Owned D3D11 devices and textures. The device context is not exposed yet:
-//! later capture and compositing must define their synchronization contract.
+//! Owned D3D11 resources and monitor capture. Immediate contexts remain private.
 
 use crate::{describe, enumerate};
 use windows::core::{Error, Result};
@@ -133,5 +132,166 @@ mod tests {
         for (w, h) in [(0, 48), (64, 0), (16_385, 48)] {
             assert_eq!(device.create_bgra_texture(w, h).err().unwrap().code(), E_INVALIDARG);
         }
+    }
+}
+
+/// Live display metadata. The adapter LUID and output index are session-local;
+/// enumerate again after a display configuration change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub adapter_luid: u64,
+    pub output_index: u32,
+    pub name: String,
+    pub desktop_bounds: (i32, i32, i32, i32),
+    pub rotation: i32,
+}
+
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
+};
+
+/// Enumerate only outputs attached to the current desktop.
+pub fn displays() -> Result<Vec<DisplayInfo>> {
+    let mut displays = Vec::new();
+    for adapter in enumerate()? {
+        let luid = describe(&adapter)?.luid;
+        for index in 0..u32::MAX {
+            // SAFETY: the adapter is alive; the index is a value, not a pointer.
+            let output = match unsafe { adapter.EnumOutputs(index) } {
+                Ok(output) => output,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e),
+            };
+            // SAFETY: the live output returns a descriptor by value.
+            let desc = unsafe { output.GetDesc()? };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let len = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+            let rect = desc.DesktopCoordinates;
+            displays.push(DisplayInfo {
+                adapter_luid: luid,
+                output_index: index,
+                name: String::from_utf16_lossy(&desc.DeviceName[..len]),
+                desktop_bounds: (rect.left, rect.top, rect.right, rect.bottom),
+                rotation: desc.Rotation.0,
+            });
+        }
+    }
+    Ok(displays)
+}
+
+/// Acquired frame lifetime guard. Releases the DXGI-owned frame even if
+/// resource conversion, allocation, or validation returns an error.
+struct Acquired<'a> {
+    duplication: &'a IDXGIOutputDuplication,
+    active: bool,
+}
+
+impl Acquired<'_> {
+    fn release(mut self) -> Result<()> {
+        self.active = false;
+        // SAFETY: AcquireNextFrame succeeded; this is its single release.
+        unsafe { self.duplication.ReleaseFrame() }
+    }
+}
+
+impl Drop for Acquired<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: the guard exists only following a successful acquisition.
+            let _ = unsafe { self.duplication.ReleaseFrame() };
+        }
+    }
+}
+
+/// Full-monitor Desktop Duplication session. The immediate context is private
+/// and all frame operations require exclusive access. A cached GPU texture
+/// is overwritten on the next successful capture; callers borrow it.
+pub struct DesktopCapture {
+    duplication: IDXGIOutputDuplication,
+    context: ID3D11DeviceContext,
+    graphics: GraphicsDevice,
+    cached: Option<BgraTexture>,
+    // Keep the session and context confined to their creation thread.
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub struct DesktopFrame<'a> {
+    pub texture: &'a BgraTexture,
+    /// Number of desktop updates accumulated by DXGI.
+    pub accumulated_frames: u32,
+    /// Native QPC ticks; not a nanosecond timestamp.
+    pub present_qpc: i64,
+}
+
+impl DesktopCapture {
+    /// Start capture only for an explicitly selected, still-present display.
+    /// This captures a monitor, not a window; pointer shapes and rotation
+    /// correction are not yet composited.
+    pub fn open(selected: &DisplayInfo) -> Result<Self> {
+        for adapter in enumerate()? {
+            if describe(&adapter)?.luid != selected.adapter_luid {
+                continue;
+            }
+            // SAFETY: live adapter, value index. Stale indexes return an error.
+            let output = unsafe { adapter.EnumOutputs(selected.output_index)? };
+            // SAFETY: live output and value result.
+            let desc = unsafe { output.GetDesc()? };
+            let len = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+            if !desc.AttachedToDesktop.as_bool()
+                || String::from_utf16_lossy(&desc.DeviceName[..len]) != selected.name {
+                return Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND));
+            }
+            let output: IDXGIOutput1 = output.cast()?;
+            let graphics = GraphicsDevice::create(
+                Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, Some(selected.adapter_luid)
+            )?;
+            // SAFETY: the D3D device was created on the exact output adapter.
+            let duplication = unsafe { output.DuplicateOutput(&graphics.device)? };
+            // SAFETY: owned live device; no external context access.
+            let context = unsafe { graphics.device.GetImmediateContext()? };
+            return Ok(Self { duplication, context, graphics, cached: None, _thread: Default::default() });
+        }
+        Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
+    }
+
+    /// Wait for a desktop update, up to a bounded timeout. None means timeout,
+    /// not failure. Access-loss and other native errors propagate; the owner
+    /// must re-enumerate and recreate the session after display changes.
+    /// The full BGRA texture is copied on GPU; no CPU mapping occurs.
+    pub fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<DesktopFrame<'_>>> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: both initialized output slots are writable. Exclusive self
+        // ensures no concurrent acquisition on this duplication object.
+        match unsafe { self.duplication.AcquireNextFrame(timeout_ms.min(1000), &mut info, &mut resource) } {
+            Ok(()) => {},
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let acquired = Acquired { duplication: &self.duplication, active: true };
+        let source: ID3D11Texture2D = resource.ok_or_else(|| Error::from_hresult(E_POINTER))?.cast()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: live acquired texture, valid descriptor output.
+        unsafe { source.GetDesc(&mut desc) };
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1
+            || desc.SampleDesc.Quality != 0 || desc.MipLevels != 1 || desc.ArraySize != 1 {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        if self.cached.as_ref().is_none_or(|texture| texture.dimensions() != (desc.Width, desc.Height)) {
+            self.cached = Some(self.graphics.create_bgra_texture(desc.Width, desc.Height)?);
+        }
+        let target = self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        // SAFETY: both resources belong to this device; dimensions, format,
+        // sample count, array size and mip count match. Context is thread-confined.
+        unsafe { self.context.CopyResource(&target.texture, &source) };
+        // SAFETY: a live device reports its removal status.
+        unsafe { self.graphics.device.GetDeviceRemovedReason()? };
+        acquired.release()?;
+        Ok(Some(DesktopFrame { texture: target, accumulated_frames: info.AccumulatedFrames, present_qpc: info.LastPresentTime }))
     }
 }
