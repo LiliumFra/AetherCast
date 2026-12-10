@@ -1,14 +1,17 @@
-//! Compositor CPU inicial para Linux.
+//! Compositor para Linux.
 //!
 //! Implementa la misma API que el compositor Metal de macOS para desacoplar el
-//! engine de la plataforma. Es funcional para `--selftest` y fuentes básicas
-//! (color, imagen, texto, vídeo/cámara/pantalla cuando exista captura); las
-//! operaciones se implementan en memoria NV12/BGRA de `platform::cv`. El backend
-//! Vulkan/DMA-BUF sustituirá la rasterización CPU sin cambiar el engine.
+//! engine de la plataforma. Rasteriza con Vulkan mediante wgpu cuando hay un
+//! dispositivo disponible y conserva un fallback CPU funcional. La entrada y la
+//! salida todavía pasan por memoria CPU; el salto a DMA-BUF debe sustituir estas
+//! copias sin cambiar el engine.
 
-use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE, PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer};
+use super::sys::{
+    BufferPool, ColorMatrix, PixelBuffer, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE,
+    PIXEL_FORMAT_NV12_VIDEO_RANGE,
+};
 use crate::config::{
-    ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain,
+    contain, ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert,
 };
 use std::collections::HashMap;
 
@@ -45,14 +48,27 @@ pub enum Target {
     Preview(u32, u32),
 }
 
-/// Recursos del renderer. En esta primera implementación no hay dispositivo GPU
-/// que inicializar; conserva la forma de la API para que `core` no dependa de Metal.
+/// Recursos del renderer. Conserva la forma de la API macOS para que `core` no
+/// dependa de Metal; en Linux el dispositivo es un compositor Vulkan/wgpu.
 #[derive(Clone)]
-pub struct MetalResources;
+pub struct GpuResources {
+    vulkan:
+        Option<std::sync::Arc<parking_lot::Mutex<platform::vulkan_compositor::VulkanCompositor>>>,
+}
 
-impl MetalResources {
+impl GpuResources {
     pub fn prepare() -> Option<Self> {
-        Some(Self)
+        let vulkan = match platform::vulkan_compositor::VulkanCompositor::new() {
+            Ok(compositor) => {
+                log::info!("Compositor Vulkan activo: {}", compositor.adapter_name());
+                Some(std::sync::Arc::new(parking_lot::Mutex::new(compositor)))
+            }
+            Err(error) => {
+                log::warn!("Compositor Vulkan no disponible; se usa CPU: {error}");
+                None
+            }
+        };
+        Some(Self { vulkan })
     }
 }
 
@@ -72,6 +88,7 @@ type ImageCache = std::rc::Rc<std::cell::RefCell<HashMap<String, Option<PixelBuf
 type TextCache = std::rc::Rc<std::cell::RefCell<HashMap<(String, u32, u32), Option<PixelBuffer>>>>;
 
 pub struct Compositor {
+    resources: GpuResources,
     canvas: (u32, u32),
     images: ImageCache,
     texts: TextCache,
@@ -85,11 +102,13 @@ pub struct Compositor {
     pub chat_rect: Option<(f32, f32, f32, f32)>,
     twitch_layers: Vec<Layer>,
     twitch_preview_only: bool,
+    vulkan_failed: bool,
 }
 
 impl Compositor {
-    pub fn new(_metal: MetalResources) -> Self {
+    pub fn new(gpu: GpuResources) -> Self {
         Self {
+            resources: gpu,
             canvas: (0, 0),
             images: Default::default(),
             texts: Default::default(),
@@ -101,13 +120,19 @@ impl Compositor {
             chat_rect: None,
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
+            vulkan_failed: false,
         }
     }
 
     pub fn renderer(&self) -> super::gpu::Renderer {
-        // Hasta el backend Vulkan se informa como fallo de GPU: la composición sí
-        // existe, pero el diagnóstico no debe afirmar que usa hardware gráfico.
-        super::gpu::Renderer::Failed
+        if let Some(vulkan) = &self.resources.vulkan
+            && !self.vulkan_failed
+        {
+            return super::gpu::Renderer::Vulkan {
+                name: vulkan.lock().adapter_name().to_string(),
+            };
+        }
+        super::gpu::Renderer::Cpu
     }
 
     pub fn set_canvas(&mut self, width: u32, height: u32) {
@@ -128,7 +153,11 @@ impl Compositor {
         self.texts.borrow_mut().clear();
     }
 
-    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<std::sync::Arc<ChatHighlight>>) {
+    pub fn retain_sources(
+        &mut self,
+        keep: &HashMap<u64, bool>,
+        chat: Option<std::sync::Arc<ChatHighlight>>,
+    ) {
         self.chat = chat;
         let previous = self.native_sizes.len();
         self.native_sizes.retain(|id, _| keep.contains_key(id));
@@ -144,7 +173,11 @@ impl Compositor {
     }
 
     #[cfg(test)]
-    pub fn compose(&mut self, scene: &Scene, frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+    pub fn compose(
+        &mut self,
+        scene: &Scene,
+        frame_for: impl FnMut(usize) -> Option<SourceFrame>,
+    ) -> Vec<Layer> {
         self.compose_at(scene, crate::config::now_ms(), frame_for)
     }
 
@@ -163,7 +196,14 @@ impl Compositor {
             match &source.kind {
                 SourceKind::Color { rgb } => {
                     self.note_size(source.id, (source.w, source.h));
-                    layers.push(layer(LayerContent::Color(*rgb), source.x, source.y, source.w, source.h, source.opacity));
+                    layers.push(layer(
+                        LayerContent::Color(*rgb),
+                        source.x,
+                        source.y,
+                        source.w,
+                        source.h,
+                        source.opacity,
+                    ));
                 }
                 SourceKind::Text { text, size, rgb } => {
                     if let Some(frame) = self.text_frame(text, *size, *rgb) {
@@ -172,7 +212,9 @@ impl Compositor {
                 }
                 SourceKind::Countdown(countdown) => {
                     let text = countdown.display_text(now_ms);
-                    if let Some(frame) = self.text_frame(&text, countdown.style.size, countdown.style.rgb) {
+                    if let Some(frame) =
+                        self.text_frame(&text, countdown.style.size, countdown.style.rgb)
+                    {
                         self.push_frame_layer(&mut layers, source, frame, None);
                     }
                 }
@@ -199,16 +241,29 @@ impl Compositor {
                     let line_h = style.size * 1.35;
                     let mut count = 0;
                     let feed_messages = self.feed_messages.clone();
-                    for message in feed_messages.iter().rev().filter(|m| style.platforms.includes(m.platform)) {
+                    for message in feed_messages
+                        .iter()
+                        .rev()
+                        .filter(|m| style.platforms.includes(m.platform))
+                    {
                         if count >= 8 || y - line_h < source.y {
                             break;
                         }
                         let text = format!("{}: {}", message.content.name, message.content.text);
-                        if let Some(frame) = self.text_frame(&text, style.size, message.content.color) {
+                        if let Some(frame) =
+                            self.text_frame(&text, style.size, message.content.color)
+                        {
                             let scale = (source.w / frame.width() as f32).min(1.0);
                             let h = frame.height() as f32 * scale;
                             y -= h;
-                            layers.push(layer(LayerContent::Frame(frame), source.x, y, source.w, h, source.opacity));
+                            layers.push(layer(
+                                LayerContent::Frame(frame),
+                                source.x,
+                                y,
+                                source.w,
+                                h,
+                                source.opacity,
+                            ));
                         }
                         count += 1;
                     }
@@ -227,7 +282,14 @@ impl Compositor {
                                 let h = frame.height() as f32 * scale;
                                 let x = source.x + (source.w - w) / 2.0;
                                 let y = source.y + (source.h - h) / 2.0;
-                                self.twitch_layers.push(layer(LayerContent::Frame(frame), x, y, w, h, source.opacity));
+                                self.twitch_layers.push(layer(
+                                    LayerContent::Frame(frame),
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    source.opacity,
+                                ));
                                 self.twitch_preview_only = alert.test;
                             }
                         }
@@ -247,7 +309,13 @@ impl Compositor {
         layers
     }
 
-    fn push_frame_layer(&mut self, layers: &mut Vec<Layer>, source: &Source, frame: PixelBuffer, person: Option<PixelBuffer>) {
+    fn push_frame_layer(
+        &mut self,
+        layers: &mut Vec<Layer>,
+        source: &Source,
+        frame: PixelBuffer,
+        person: Option<PixelBuffer>,
+    ) {
         let (iw, ih) = (frame.width() as f32, frame.height() as f32);
         if iw < 1.0 || ih < 1.0 {
             return;
@@ -257,13 +325,16 @@ impl Compositor {
         let mut layer = layer(LayerContent::Frame(frame), x, y, w, h, source.opacity);
         layer.region = source.crop.uv((iw, ih));
         // La máscara de persona todavía no tiene modelo Linux; cuando exista se
-        // aplicará en `blend_layer` igual que en Metal. Conservar el argumento
+        // aplicará en la rasterización igual que en Metal. Conservar el argumento
         // evita que esa integración cambie `compose_at`.
         let _ = person.filter(|_| source.effects.remove_background);
-        // Máscaras/bordes/sombras quedan pendientes en el rasterizador CPU; el
+        // Máscaras/bordes/sombras quedan pendientes en el compositor Linux; el
         // recorte rectangular básico sí queda representado por `region`.
-        if source.effects.mask != Mask::None || source.effects.border_width > 0.0 || source.effects.shadow {
-            log::debug!("Efectos de forma aún no implementados en el compositor CPU Linux");
+        if source.effects.mask != Mask::None
+            || source.effects.border_width > 0.0
+            || source.effects.shadow
+        {
+            log::debug!("Efectos de forma aún no implementados en el compositor Linux");
         }
         layers.push(layer);
     }
@@ -273,7 +344,9 @@ impl Compositor {
             return cached.clone();
         }
         let loaded = load_image(path);
-        self.images.borrow_mut().insert(path.to_string(), loaded.clone());
+        self.images
+            .borrow_mut()
+            .insert(path.to_string(), loaded.clone());
         loaded
     }
 
@@ -301,8 +374,13 @@ impl Compositor {
         false
     }
 
-    pub fn update_feeds(&mut self, messages: &std::sync::Arc<Vec<ChatMessage>>, _live: bool) -> bool {
-        let changed = !std::sync::Arc::ptr_eq(&self.feed_messages, messages) && self.feed_messages != *messages;
+    pub fn update_feeds(
+        &mut self,
+        messages: &std::sync::Arc<Vec<ChatMessage>>,
+        _live: bool,
+    ) -> bool {
+        let changed = !std::sync::Arc::ptr_eq(&self.feed_messages, messages)
+            && self.feed_messages != *messages;
         self.feed_messages = messages.clone();
         changed
     }
@@ -318,7 +396,10 @@ impl Compositor {
     pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
         let layers = std::mem::take(&mut self.twitch_layers);
         let preview_only = std::mem::take(&mut self.twitch_preview_only);
-        (!layers.is_empty()).then_some(TwitchLayers { layers, preview_only })
+        (!layers.is_empty()).then_some(TwitchLayers {
+            layers,
+            preview_only,
+        })
     }
 
     pub fn shows_twitch_alert(&self) -> bool {
@@ -326,7 +407,8 @@ impl Compositor {
     }
 
     pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
-        self.render_frame(layers, target, None).map(|(frame, _)| frame)
+        self.render_frame(layers, target, None)
+            .map(|(frame, _)| frame)
     }
 
     pub fn render_frame(
@@ -336,11 +418,11 @@ impl Compositor {
         preview_size: Option<(u32, u32)>,
     ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
         let (w, h) = self.target_size(target)?;
-        let output = render_layers(layers, w, h, target)?;
+        let output = self.render_layers(layers, w, h, target)?;
         let scaled = if matches!(target, Target::Program) {
             preview_size.and_then(|(pw, ph)| {
                 let preview_layer = self.full_layer(output.clone(), 1.0);
-                render_layers(&[preview_layer], pw, ph, Target::Preview(pw, ph))
+                self.render_layers(&[preview_layer], pw, ph, Target::Preview(pw, ph))
             })
         } else {
             None
@@ -348,7 +430,12 @@ impl Compositor {
         Some((output, scaled))
     }
 
-    pub fn submit_frame(&mut self, layers: &[Layer], target: Target, preview_size: Option<(u32, u32)>) -> Option<PendingRender> {
+    pub fn submit_frame(
+        &mut self,
+        layers: &[Layer],
+        target: Target,
+        preview_size: Option<(u32, u32)>,
+    ) -> Option<PendingRender> {
         let (buffer, preview) = self.render_frame(layers, target, preview_size)?;
         Some(PendingRender { buffer, preview })
     }
@@ -384,20 +471,36 @@ impl Compositor {
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
-        let (buffer, preview) = self.render_transition(first, second, opacity, target, preview_size)?;
+        let (buffer, preview) =
+            self.render_transition(first, second, opacity, target, preview_size)?;
         Some(PendingRender { buffer, preview })
     }
 
-    pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+    pub fn complete_render(
+        &mut self,
+        pending: PendingRender,
+    ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
         Some((pending.buffer, pending.preview))
     }
 
     pub fn full_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
         let (w, h) = self.canvas;
-        layer(LayerContent::Frame(frame), 0.0, 0.0, w as f32, h as f32, opacity)
+        layer(
+            LayerContent::Frame(frame),
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            opacity,
+        )
     }
 
-    pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
+    pub fn render_preview_from_output(
+        &mut self,
+        output: &PixelBuffer,
+        pw: u32,
+        ph: u32,
+    ) -> Option<PixelBuffer> {
         let (w, h) = (pw.max(1), ph.max(1));
         let preview = Layer {
             content: LayerContent::Frame(output.clone()),
@@ -408,7 +511,31 @@ impl Compositor {
             opacity: 1.0,
             region: FULL_REGION,
         };
-        render_layers(&[preview], w, h, Target::Preview(w, h))
+        self.render_layers(&[preview], w, h, Target::Preview(w, h))
+    }
+
+    fn render_layers(
+        &mut self,
+        layers: &[Layer],
+        width: u32,
+        height: u32,
+        target: Target,
+    ) -> Option<PixelBuffer> {
+        if !self.vulkan_failed
+            && let Some(vulkan) = &self.resources.vulkan
+        {
+            match render_layers_vulkan(vulkan, layers, width, height, target) {
+                Ok(frame) => return Some(frame),
+                Err(VulkanRenderError::Unsupported) => {
+                    log::debug!("Una capa no tiene representación Vulkan; frame por CPU");
+                }
+                Err(VulkanRenderError::Failed(error)) => {
+                    self.vulkan_failed = true;
+                    log::warn!("Compositor Vulkan falló; el resto de la sesión usa CPU: {error}");
+                }
+            }
+        }
+        render_layers(layers, width, height, target)
     }
 
     fn target_size(&self, target: Target) -> Option<(u32, u32)> {
@@ -420,12 +547,242 @@ impl Compositor {
     }
 }
 
+enum PreparedContent {
+    Color(u32),
+    Bgra {
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        stride: usize,
+    },
+    Nv12 {
+        y: Vec<u8>,
+        uv: Vec<u8>,
+        width: u32,
+        height: u32,
+        y_stride: usize,
+        uv_stride: usize,
+        video_range: bool,
+        bt601: bool,
+    },
+}
+
+impl PreparedContent {
+    fn as_vulkan(&self) -> platform::vulkan_compositor::VulkanLayerContent<'_> {
+        use platform::vulkan_compositor::{BgraPlane, Nv12Planes, VulkanLayerContent};
+        match self {
+            Self::Color(rgb) => VulkanLayerContent::Color(*rgb),
+            Self::Bgra {
+                data,
+                width,
+                height,
+                stride,
+            } => VulkanLayerContent::Bgra(BgraPlane {
+                data,
+                width: *width,
+                height: *height,
+                stride: *stride,
+            }),
+            Self::Nv12 {
+                y,
+                uv,
+                width,
+                height,
+                y_stride,
+                uv_stride,
+                video_range,
+                bt601,
+            } => VulkanLayerContent::Nv12(Nv12Planes {
+                y,
+                uv,
+                width: *width,
+                height: *height,
+                y_stride: *y_stride,
+                uv_stride: *uv_stride,
+                video_range: *video_range,
+                bt601: *bt601,
+            }),
+        }
+    }
+}
+
+fn align_copy_plane_rows(
+    data: &[u8],
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Option<(Vec<u8>, usize)> {
+    if stride < row_bytes
+        || data.len()
+            < stride
+                .checked_mul(rows.checked_sub(1)?)?
+                .checked_add(row_bytes)?
+    {
+        return None;
+    }
+    let aligned_stride = row_bytes.div_ceil(256).checked_mul(256)?;
+    let mut out = vec![0u8; aligned_stride.checked_mul(rows)?];
+    for y in 0..rows {
+        let src = y * stride;
+        let dst = y * aligned_stride;
+        out[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+    }
+    Some((out, aligned_stride))
+}
+
+fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
+    match content {
+        LayerContent::Color(rgb) => Some(PreparedContent::Color(*rgb)),
+        LayerContent::Frame(frame) if frame.pixel_format() == PIXEL_FORMAT_32BGRA => {
+            let lock = frame.lock_read()?;
+            let plane = lock.plane(0)?;
+            let width = frame.width();
+            let height = frame.height();
+            let (data, stride) =
+                align_copy_plane_rows(plane.data, plane.stride, width.checked_mul(4)?, height)?;
+            Some(PreparedContent::Bgra {
+                data,
+                width: width as u32,
+                height: height as u32,
+                stride,
+            })
+        }
+        LayerContent::Frame(frame) if frame.is_planar() => {
+            let lock = frame.lock_read()?;
+            let y_plane = lock.plane(0)?;
+            let uv_plane = lock.plane(1)?;
+            let width = frame.width();
+            let height = frame.height();
+            let chroma_height = height.div_ceil(2);
+            let (y, y_stride) = align_copy_plane_rows(y_plane.data, y_plane.stride, width, height)?;
+            let uv_width = width.div_ceil(2) * 2;
+            let (uv, uv_stride) =
+                align_copy_plane_rows(uv_plane.data, uv_plane.stride, uv_width, chroma_height)?;
+            Some(PreparedContent::Nv12 {
+                y,
+                uv,
+                width: width as u32,
+                height: height as u32,
+                y_stride,
+                uv_stride,
+                video_range: frame.pixel_format() == PIXEL_FORMAT_NV12_VIDEO_RANGE,
+                bt601: frame.is_bt601(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn nv12_frame_data_to_buffer(
+    frame: platform::vulkan_compositor::Nv12FrameData,
+    matrix: ColorMatrix,
+    video_range: bool,
+) -> Option<PixelBuffer> {
+    let format = if video_range {
+        PIXEL_FORMAT_NV12_VIDEO_RANGE
+    } else {
+        PIXEL_FORMAT_NV12_FULL_RANGE
+    };
+    let pool = BufferPool::new(frame.width, frame.height, format, matrix)?;
+    let mut out = pool.next_mut()?;
+    {
+        let mut lock = out.lock()?;
+        {
+            let mut plane = lock.plane_mut(0)?;
+            for y in 0..frame.height as usize {
+                let row = plane.row_mut(y, frame.width as usize)?;
+                let start = y * frame.y_stride;
+                row.copy_from_slice(&frame.data[start..start + frame.width as usize]);
+            }
+        }
+        {
+            let mut plane = lock.plane_mut(1)?;
+            let chroma_height = frame.height.div_ceil(2) as usize;
+            for y in 0..chroma_height {
+                let row = plane.row_mut(y, frame.uv_stride)?;
+                let start = frame.uv_offset + y * frame.uv_stride;
+                row.copy_from_slice(&frame.data[start..start + frame.uv_stride]);
+            }
+        }
+    }
+    Some(out.into_shared())
+}
+
+enum VulkanRenderError {
+    Unsupported,
+    Failed(String),
+}
+
+fn render_layers_vulkan(
+    vulkan: &std::sync::Arc<parking_lot::Mutex<platform::vulkan_compositor::VulkanCompositor>>,
+    layers: &[Layer],
+    width: u32,
+    height: u32,
+    target: Target,
+) -> Result<PixelBuffer, VulkanRenderError> {
+    use platform::vulkan_compositor::VulkanLayer;
+    // Si una capa no puede subirse a GPU, no la omitimos silenciosamente:
+    // falla el intento completo y el caller reintenta el frame por CPU.
+    let visible: Vec<&Layer> = layers
+        .iter()
+        .filter(|layer| layer.w > 0.0 && layer.h > 0.0 && layer.opacity > 0.0)
+        .collect();
+    let mut prepared = Vec::with_capacity(visible.len());
+    for layer in &visible {
+        let Some(content) = prepare_content(&layer.content) else {
+            return Err(VulkanRenderError::Unsupported);
+        };
+        prepared.push(content);
+    }
+    let gpu_layers: Vec<VulkanLayer<'_>> = visible
+        .iter()
+        .zip(&prepared)
+        .map(|(layer, content)| VulkanLayer {
+            content: content.as_vulkan(),
+            x: layer.x,
+            y: layer.y,
+            w: layer.w,
+            h: layer.h,
+            opacity: layer.opacity,
+            region: layer.region,
+        })
+        .collect();
+    let (bt601, video_range) = match target {
+        Target::Program => (false, true),
+        Target::Preview(..) => (true, false),
+    };
+    let frame = vulkan
+        .lock()
+        .render_nv12(width, height, &gpu_layers, bt601, video_range)
+        .map_err(VulkanRenderError::Failed)?;
+    let matrix = if bt601 {
+        ColorMatrix::Bt601
+    } else {
+        ColorMatrix::Bt709
+    };
+    nv12_frame_data_to_buffer(frame, matrix, video_range).ok_or_else(|| {
+        VulkanRenderError::Failed("no se pudo copiar la salida NV12 Vulkan".to_string())
+    })
+}
+
 fn layer(content: LayerContent, x: f32, y: f32, w: f32, h: f32, opacity: f32) -> Layer {
-    Layer { content, x, y, w, h, opacity, region: FULL_REGION }
+    Layer {
+        content,
+        x,
+        y,
+        w,
+        h,
+        opacity,
+        region: FULL_REGION,
+    }
 }
 
 fn rgb(rgb: u32) -> [u8; 3] {
-    [((rgb >> 16) & 255) as u8, ((rgb >> 8) & 255) as u8, (rgb & 255) as u8]
+    [
+        ((rgb >> 16) & 255) as u8,
+        ((rgb >> 8) & 255) as u8,
+        (rgb & 255) as u8,
+    ]
 }
 
 fn load_image(path: &str) -> Option<PixelBuffer> {
@@ -467,7 +824,11 @@ fn font() -> Option<ab_glyph::FontArc> {
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
         ];
-        PATHS.iter().find_map(|path| std::fs::read(path).ok().and_then(|data| ab_glyph::FontArc::try_from_vec(data).ok()))
+        PATHS.iter().find_map(|path| {
+            std::fs::read(path)
+                .ok()
+                .and_then(|data| ab_glyph::FontArc::try_from_vec(data).ok())
+        })
     })
     .clone()
 }
@@ -491,7 +852,7 @@ fn measure_text(text: &str, size: f32) -> Option<(f32, f32)> {
 }
 
 fn rasterize_text(text: &str, size: f32, rgb_value: u32) -> Option<PixelBuffer> {
-    use ab_glyph::{Font, ScaleFont, point};
+    use ab_glyph::{point, Font, ScaleFont};
     if text.is_empty() {
         return None;
     }
@@ -574,15 +935,32 @@ fn sample_nv12(frame: &PixelBuffer, u: f32, v: f32) -> Option<[u8; 4]> {
     let cb = *row.get(cx * 2)? as f32 - 128.0;
     let cr = *row.get(cx * 2 + 1)? as f32 - 128.0;
     let video_range = frame.pixel_format() == PIXEL_FORMAT_NV12_VIDEO_RANGE;
-    let luma = if video_range { (yv - 16.0) * 255.0 / 219.0 } else { yv };
+    let luma = if video_range {
+        (yv - 16.0) * 255.0 / 219.0
+    } else {
+        yv
+    };
     let chroma = if video_range { cb * 255.0 / 224.0 } else { cb };
     let chroma_r = if video_range { cr * 255.0 / 224.0 } else { cr };
     let (r, g, b) = if frame.is_bt601() {
-        (luma + 1.402 * chroma_r, luma - 0.3441 * chroma - 0.7141 * chroma_r, luma + 1.772 * chroma)
+        (
+            luma + 1.402 * chroma_r,
+            luma - 0.3441 * chroma - 0.7141 * chroma_r,
+            luma + 1.772 * chroma,
+        )
     } else {
-        (luma + 1.5748 * chroma_r, luma - 0.1873 * chroma - 0.4681 * chroma_r, luma + 1.8556 * chroma)
+        (
+            luma + 1.5748 * chroma_r,
+            luma - 0.1873 * chroma - 0.4681 * chroma_r,
+            luma + 1.8556 * chroma,
+        )
     };
-    Some([r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8, 255])
+    Some([
+        r.clamp(0.0, 255.0) as u8,
+        g.clamp(0.0, 255.0) as u8,
+        b.clamp(0.0, 255.0) as u8,
+        255,
+    ])
 }
 
 fn sample(content: &LayerContent, u: f32, v: f32) -> Option<[u8; 4]> {
@@ -591,7 +969,9 @@ fn sample(content: &LayerContent, u: f32, v: f32) -> Option<[u8; 4]> {
             let [r, g, b] = rgb(*value);
             Some([r, g, b, 255])
         }
-        LayerContent::Frame(frame) if frame.pixel_format() == PIXEL_FORMAT_32BGRA => sample_bgra(frame, u, v),
+        LayerContent::Frame(frame) if frame.pixel_format() == PIXEL_FORMAT_32BGRA => {
+            sample_bgra(frame, u, v)
+        }
         LayerContent::Frame(frame) if frame.is_planar() => sample_nv12(frame, u, v),
         _ => None,
     }
@@ -612,7 +992,9 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
         for x in x0..x1 {
             let local_x = (x as f32 + 0.5 - layer.x) / layer.w;
             let u = u0 + local_x.clamp(0.0, 1.0) * (u1 - u0);
-            let Some([r, g, b, a]) = sample(&layer.content, u, v) else { continue };
+            let Some([r, g, b, a]) = sample(&layer.content, u, v) else {
+                continue;
+            };
             let sa = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
             if sa <= 0.0 {
                 continue;
@@ -628,8 +1010,18 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
     }
 }
 
-fn write_nv12(rgba: &[[f32; 4]], width: usize, height: usize, matrix: ColorMatrix, video_range: bool) -> Option<PixelBuffer> {
-    let format = if video_range { PIXEL_FORMAT_NV12_VIDEO_RANGE } else { PIXEL_FORMAT_NV12_FULL_RANGE };
+fn write_nv12(
+    rgba: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    matrix: ColorMatrix,
+    video_range: bool,
+) -> Option<PixelBuffer> {
+    let format = if video_range {
+        PIXEL_FORMAT_NV12_VIDEO_RANGE
+    } else {
+        PIXEL_FORMAT_NV12_FULL_RANGE
+    };
     let pool = BufferPool::new(width as u32, height as u32, format, matrix)?;
     let mut out = pool.next_mut()?;
     {
@@ -645,7 +1037,11 @@ fn write_nv12(rgba: &[[f32; 4]], width: usize, height: usize, matrix: ColorMatri
                         ColorMatrix::Bt709 => 0.2126 * r + 0.7152 * g + 0.0722 * b,
                         ColorMatrix::Bt601 => 0.299 * r + 0.587 * g + 0.114 * b,
                     };
-                    let value = if video_range { 16.0 + luma * 219.0 } else { luma * 255.0 };
+                    let value = if video_range {
+                        16.0 + luma * 219.0
+                    } else {
+                        luma * 255.0
+                    };
                     *dst = value.round().clamp(0.0, 255.0) as u8;
                 }
             }
@@ -675,7 +1071,9 @@ fn write_nv12(rgba: &[[f32; 4]], width: usize, height: usize, matrix: ColorMatri
                     }
                     let (r, g, b) = (sum[0] / count, sum[1] / count, sum[2] / count);
                     let (luma, cb_scale, cr_scale) = match matrix {
-                        ColorMatrix::Bt709 => (0.2126 * r + 0.7152 * g + 0.0722 * b, 1.8556, 1.5748),
+                        ColorMatrix::Bt709 => {
+                            (0.2126 * r + 0.7152 * g + 0.0722 * b, 1.8556, 1.5748)
+                        }
                         ColorMatrix::Bt601 => (0.299 * r + 0.587 * g + 0.114 * b, 1.772, 1.402),
                     };
                     let mut cb = (b - luma) / cb_scale;
@@ -724,6 +1122,10 @@ pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
         width = width.max(w);
         height = height.max(h);
     }
-    let pad = if style.background { style.bg_padding.max(0.0) * 2.0 } else { 0.0 };
+    let pad = if style.background {
+        style.bg_padding.max(0.0) * 2.0
+    } else {
+        0.0
+    };
     Some((width + pad, height + pad))
 }

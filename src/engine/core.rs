@@ -7,7 +7,7 @@
 
 use super::audio::{Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot, MaskedSlot};
-use super::compositor::{Compositor, MetalResources, SourceFrame, Target};
+use super::compositor::{Compositor, GpuResources, SourceFrame, Target};
 use super::enhanced::{EnhancedState, Interleaver};
 use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
@@ -1755,7 +1755,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = platform::autoreleasepool(|| MetalResources::prepare()) {
+        if let Some(metal) = platform::autoreleasepool(GpuResources::prepare) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;

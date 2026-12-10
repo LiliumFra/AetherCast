@@ -1,8 +1,8 @@
 # Development
 
-Requires stable Rust. macOS 14 or later is the complete platform; Linux is an in-progress port with a working CPU fallback pipeline.
+Requires stable Rust. macOS 14 or later is the complete platform; Linux is an in-progress port with Vulkan compositing and a CPU fallback pipeline.
 
-Linux build dependencies (Debian/Ubuntu names): `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libpulse-dev`, `libv4l-dev`, `libclang-dev`, `pkg-config`, plus the usual Wayland/X11 development packages required by GPUI. Wayland screen capture needs a running PipeWire session, `xdg-desktop-portal`, a desktop portal backend and a session manager such as `wireplumber`; X11 uses direct `GetImage` capture as a CPU fallback and does not need the portal. The CPU fallback works without special GPU support; the planned zero-copy path will require a Vulkan-capable driver with DMA-BUF import and either VAAPI or Vulkan Video encode support.
+Linux build dependencies (Debian/Ubuntu names): `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libpulse-dev`, `libv4l-dev`, `libclang-dev`, `pkg-config`, plus the usual Wayland/X11 development packages required by GPUI. Wayland screen capture needs a running PipeWire session, `xdg-desktop-portal`, a desktop portal backend and a session manager such as `wireplumber`; X11 uses direct `GetImage` capture as a CPU fallback and does not need the portal. The CPU fallback works without special GPU support; Vulkan compositing needs a working Vulkan driver (llvmpipe/lavapipe is enough for correctness tests), and the planned zero-copy path will require DMA-BUF import plus either VAAPI or Vulkan Video encode support.
 
 ```sh
 cargo run --release          # run
@@ -21,11 +21,11 @@ cargo test                   # tests, including UI tests in a headless window (r
 
 The Linux port keeps the same engine API and confines FFI/unsafe code to `crates/platform`:
 
-- Implemented: V4L2 cameras (NV12/YUYV/MJPEG), PulseAudio/PipeWire-compatible microphone and monitor-source capture through CPAL, xdg-desktop-portal + raw PipeWire capture on Wayland, direct X11 display/window capture, CPU compositing, OpenH264 H.264 and SoundKit AAC. `--selftest` exercises composite → encode → record without UI.
-- PipeWire/X11 video currently copies frames to CPU memory (PipeWire MemFd/SHM or mappable DMA-BUF; X11 `GetImage`). The intended zero-copy path is DMA-BUF import into the Vulkan compositor and direct use by a VAAPI/Vulkan Video encoder; neither the Vulkan compositor nor hardware encoder is implemented yet. X11 capture does not embed the cursor yet and CPU capture/encoding is slow on large desktops in debug builds.
+- Implemented: V4L2 cameras (NV12/YUYV/MJPEG), PulseAudio/PipeWire-compatible microphone and monitor-source capture through CPAL, xdg-desktop-portal + raw PipeWire capture on Wayland, direct X11 display/window capture, initial Vulkan compositing (colored/textured/NV12 source quads, scaling, alpha blending and NV12 conversion) with CPU fallback, OpenH264 H.264 and SoundKit AAC. `--selftest` exercises composite → encode → record without UI.
+- PipeWire/X11 video currently copies frames to CPU memory (PipeWire MemFd/SHM or mappable DMA-BUF; X11 `GetImage`). The intended zero-copy path is DMA-BUF import into the Vulkan compositor and direct use by a VAAPI/Vulkan Video encoder; neither DMA-BUF frame sharing nor the hardware encoder is implemented yet. Vulkan input frames are currently copied into GPU textures and NV12 output is copied back to CPU memory. X11 capture does not embed the cursor yet and CPU capture/encoding is slow on large desktops in debug builds.
 - OpenH264 is a development fallback, not the licensing decision for a production codec. OpenH264 itself is BSD-licensed, but Cisco's patent-license promise applies to Cisco's prebuilt binaries; a self-compiled distributed binary needs separate legal review. Releases should prefer VAAPI/Vulkan Video or load Cisco's official binary explicitly. Do not treat the current fallback as confirmation that patent obligations are covered.
-- Browser sources, media-file playback, background removal/segmentation, HEVC and persistent portal source enumeration remain pending. Linux preview painting works through a CPU conversion rather than a shared GPU texture. On Wayland the portal may ask the user to choose the screen/window when capture starts; `--selftest --display --secs 2` is the smoke test for both Wayland and X11 capture.
-- Known rendering risk: in an Ubuntu 22.04 headless VM, GPUI on X11 selected llvmpipe/Vulkan and the window stayed transparent even though Wayland+Vulkan and X11+GL rendered correctly. This needs investigation before calling X11 support complete; it is a GPUI/wgpu presentation issue separate from the Vulkan compositor planned for the engine.
+- Browser sources, media-file playback, background removal/segmentation, HEVC and persistent portal source enumeration remain pending. Linux preview painting works through a CPU conversion rather than a shared GPU texture. Masks, borders, shadows and person cutout are still CPU/macOS-port work items in the compositor. On Wayland the portal may ask the user to choose the screen/window when capture starts; `--selftest --display --secs 2` is the smoke test for both Wayland and X11 capture.
+- Known rendering risk: in an Ubuntu 22.04 headless VM, GPUI on X11 selected llvmpipe/Vulkan and the window stayed transparent even though Wayland+Vulkan and X11+GL rendered correctly. This needs investigation before calling X11 support complete; it is a GPUI/wgpu presentation issue separate from the engine compositor.
 
 ## Platform credentials
 
@@ -91,7 +91,7 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 
 ## How it stays light
 
-- On macOS, capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes. The Linux target is being built around DMA-BUF/Vulkan for the same zero-copy property; its initial CPU fallback copies frames.
+- On macOS, capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes. The Linux target is being built around DMA-BUF/Vulkan for the same zero-copy property; the initial Vulkan compositor still copies frames in and out of the GPU.
 - An unchanged scene isn't recomposited; a still web page doesn't count as a change.
 - Expensive work only exists while used: the vertical encoder, person segmentation and each web page. With no preview, stream or recording, screen capture drops to 1 fps and the camera eventually stops.
 - The preview renders at its on-screen size and pauses when the window is hidden. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).
@@ -107,7 +107,7 @@ src/
   i18n.rs              English / Spanish UI text
   engine/
     core.rs            compositing thread (two canvases, transitions), encoding, adaptive bitrate, stats
-    compositor.rs      Metal → NV12 compositing (masks, borders, shadows, person cutout)
+    compositor.rs      Metal → NV12 compositing on macOS; Vulkan/CPU compositing on Linux
     segment.rs         background removal with Vision
     browser.rs         browser source (offscreen WKWebView)
     devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)

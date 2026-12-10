@@ -550,6 +550,9 @@ pub struct PendingRender {
     preview: Option<PixelBuffer>,
 }
 
+/// Nombre neutro usado por el engine; en macOS sigue implementado con Metal.
+pub type GpuResources = MetalResources;
+
 pub struct Compositor {
     metal: MetalResources,
     canvas: (u32, u32),

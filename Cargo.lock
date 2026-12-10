@@ -4307,6 +4307,7 @@ dependencies = [
  "ash",
  "ashpd 0.14.3",
  "block2 0.6.2",
+ "bytemuck",
  "cpal",
  "dispatch2",
  "image",
@@ -4333,9 +4334,11 @@ dependencies = [
  "objc2-web-kit",
  "openh264",
  "pipewire-sys",
+ "pollster 0.4.0",
  "soundkit-aac",
  "tokio",
  "v4l",
+ "wgpu",
  "x11rb",
 ]
 
