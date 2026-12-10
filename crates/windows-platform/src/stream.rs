@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Audio/video RTMP publishing using the original transport and a bounded queue.
-use aethercast_portable_core::{flv,packet_interleave::Interleaver,rtmp::RtmpClient};
+use midulive_portable_core::{flv,packet_interleave::Interleaver,rtmp::RtmpClient};
 use crate::{aac::{AacEncoder,AacFrame},encoder::{EncodedFrame,H264Encoder},recording::{AudioSettings,VideoSettings},hardware_encoder::{HardwareEncoder,HardwarePacket},gpu_video::Nv12Surface,avc::AvcPacketizer};
 use windows::core::GUID;
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
