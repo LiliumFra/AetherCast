@@ -34,6 +34,15 @@ pub struct Nv12Planes<'a> {
     pub bt601: bool,
 }
 
+/// Plano R8 de una máscara de persona, en bytes CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct MaskPlane<'a> {
+    pub data: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+}
+
 /// Contenido rasterizable de una capa.
 #[derive(Clone, Debug)]
 pub enum VulkanLayerContent<'a> {
@@ -74,6 +83,8 @@ pub struct VulkanLayer<'a> {
     pub region: [f32; 4],
     pub shape: Option<VulkanShape>,
     pub shadow: Option<VulkanShadow>,
+    /// Máscara R8 alineada con el UV del contenido; recorta a la persona.
+    pub person: Option<MaskPlane<'a>>,
 }
 
 /// NV12 devuelto en disposición compacta: plano Y seguido del plano UV.
@@ -114,6 +125,7 @@ pub struct VulkanCompositor {
     bgra_layout: wgpu::BindGroupLayout,
     nv12_layout: wgpu::BindGroupLayout,
     convert_layout: wgpu::BindGroupLayout,
+    dummy_mask_texture: wgpu::Texture,
     sampler: wgpu::Sampler,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -161,16 +173,34 @@ impl VulkanCompositor {
         let adapter_name = shared.adapter_name.clone();
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("midulive-layer-uniform-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
         let bgra_layout = textured_layout(&device, "midulive-bgra-layout", false);
         let nv12_layout = textured_layout(&device, "midulive-nv12-layout", true);
@@ -274,6 +304,39 @@ impl VulkanCompositor {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let dummy_mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("midulive-opaque-person-mask"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &dummy_mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[255u8; 256],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
         Ok(Self {
             targets: HashMap::new(),
             retired_targets: Vec::new(),
@@ -287,6 +350,7 @@ impl VulkanCompositor {
             bgra_layout,
             nv12_layout,
             convert_layout,
+            dummy_mask_texture,
             sampler,
             queue,
             device,
@@ -360,7 +424,8 @@ impl VulkanCompositor {
             .get(&(width, height, bt601, video_range))
             .ok_or("target Vulkan no inicializado")?;
 
-        let (render_submission, render_keepalive) = self.render_color_layers(width, height, layers, target)?;
+        let (render_submission, render_keepalive) =
+            self.render_color_layers(width, height, layers, target)?;
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(render_submission),
@@ -516,15 +581,36 @@ impl VulkanCompositor {
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
                 keepalive_buffers.push(uniform_buffer.clone());
+                let mask_texture = if let Some(mask) = layer.person {
+                    let Some(texture) = self.upload_r8(mask) else {
+                        continue;
+                    };
+                    texture
+                } else {
+                    self.dummy_mask_texture.clone()
+                };
+                let mask_view = mask_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                keepalive_textures.push(mask_texture.clone());
+                keepalive_views.push(mask_view.clone());
                 match &layer.content {
                     VulkanLayerContent::Color(_) => {
                         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("midulive-color-bind-group"),
                             layout: &self.uniform_layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform_buffer.as_entire_binding(),
-                            }],
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                                },
+                            ],
                         });
                         keepalive_bind_groups.push(bind.clone());
                         pass.set_pipeline(&self.color_pipeline);
@@ -549,8 +635,12 @@ impl VulkanCompositor {
                                     resource: wgpu::BindingResource::TextureView(&view),
                                 },
                                 wgpu::BindGroupEntry {
-                                    binding: 2,
+                                    binding: 3,
                                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(&mask_view),
                                 },
                             ],
                         });
@@ -562,7 +652,7 @@ impl VulkanCompositor {
                         pass.draw(0..4, 0..1);
                     }
                     VulkanLayerContent::BgraTexture(texture) => {
-                        let texture = if texture == &target.color_texture {
+                        let texture = if *texture == target.color_texture {
                             self_input_copy.clone().unwrap_or_else(|| texture.clone())
                         } else {
                             texture.clone()
@@ -581,8 +671,12 @@ impl VulkanCompositor {
                                     resource: wgpu::BindingResource::TextureView(&view),
                                 },
                                 wgpu::BindGroupEntry {
-                                    binding: 2,
+                                    binding: 3,
                                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(&mask_view),
                                 },
                             ],
                         });
@@ -619,6 +713,10 @@ impl VulkanCompositor {
                                 wgpu::BindGroupEntry {
                                     binding: 3,
                                     resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(&mask_view),
                                 },
                             ],
                         });
@@ -800,6 +898,35 @@ impl VulkanCompositor {
         Some(texture)
     }
 
+    fn upload_r8(&self, plane: MaskPlane<'_>) -> Option<wgpu::Texture> {
+        if plane.width == 0 || plane.height == 0 || plane.stride < plane.width as usize {
+            return None;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("midulive-person-mask-input"),
+            size: wgpu::Extent3d {
+                width: plane.width,
+                height: plane.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        upload_texture(
+            &self.queue,
+            &texture,
+            plane.data,
+            plane.stride,
+            plane.width as usize,
+            plane.height as usize,
+        )?;
+        Some(texture)
+    }
+
     fn upload_nv12(&self, planes: Nv12Planes<'_>) -> Option<(wgpu::Texture, wgpu::Texture)> {
         if planes.width == 0
             || planes.height == 0
@@ -898,12 +1025,22 @@ fn textured_layout(device: &wgpu::Device, label: &str, nv12: bool) -> wgpu::Bind
         });
     } else {
         entries.push(wgpu::BindGroupLayoutEntry {
-            binding: 2,
+            binding: 3,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         });
     }
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: 4,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    });
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some(label),
         entries: &entries,
@@ -1035,7 +1172,7 @@ fn layer_uniform(layer: &VulkanLayer<'_>, width: u32, height: u32) -> LayerUnifo
         fx: [
             f32::from(layer.shape.is_some() && layer.shadow.is_none()),
             f32::from(layer.shadow.is_some()),
-            0.0,
+            f32::from(layer.person.is_some()),
             0.0,
         ],
     }
@@ -1216,26 +1353,40 @@ fn shaped_output(rgb: vec3f, alpha: f32, local: vec2f) -> vec4f {
 @fragment
 fn fs_color(in: VertexOut) -> @location(0) vec4f {
     if layer.fx.y > 0.5 {
-        return shadow_output(in.local);
+        return person_shadow_output(in.local, in.uv);
     }
     return shaped_output(layer.color.rgb, layer.color.a * layer.conversion.x, in.local);
 }
 
-@group(0) @binding(1) var bgra_tex: texture_2d<f32>;
-@group(0) @binding(2) var bgra_sampler: sampler;
+@group(0) @binding(1) var plane_a_tex: texture_2d<f32>;
+@group(0) @binding(2) var plane_b_tex: texture_2d<f32>;
+@group(0) @binding(3) var content_sampler: sampler;
+@group(0) @binding(4) var person_tex: texture_2d<f32>;
+
+fn person_alpha(alpha: f32, uv: vec2f) -> f32 {
+    if layer.fx.z < 0.5 {
+        return alpha;
+    }
+    return alpha * textureSample(person_tex, content_sampler, uv).r;
+}
+
+fn person_shadow_output(local: vec2f, uv: vec2f) -> vec4f {
+    var out = shadow_output(local);
+    if layer.fx.z > 0.5 {
+        out.a = out.a * textureSample(person_tex, content_sampler, uv).r;
+    }
+    return out;
+}
 
 @fragment
 fn fs_bgra(in: VertexOut) -> @location(0) vec4f {
     if layer.fx.y > 0.5 {
-        return shadow_output(in.local);
+        return person_shadow_output(in.local, in.uv);
     }
-    let c = textureSample(bgra_tex, bgra_sampler, in.uv);
-    return shaped_output(c.rgb, c.a * layer.conversion.x, in.local);
+    let c = textureSample(plane_a_tex, content_sampler, in.uv);
+    let alpha = person_alpha(c.a * layer.conversion.x, in.uv);
+    return shaped_output(c.rgb, alpha, in.local);
 }
-
-@group(0) @binding(1) var y_tex: texture_2d<f32>;
-@group(0) @binding(2) var uv_tex: texture_2d<f32>;
-@group(0) @binding(3) var nv12_sampler: sampler;
 
 fn nv12_to_rgb(y: f32, cb: f32, cr: f32, video_range: f32, bt601: f32) -> vec3f {
     var luma = y;
@@ -1262,13 +1413,14 @@ fn nv12_to_rgb(y: f32, cb: f32, cr: f32, video_range: f32, bt601: f32) -> vec3f 
 
 @fragment
 fn fs_nv12(in: VertexOut) -> @location(0) vec4f {
-    let y = textureSample(y_tex, nv12_sampler, in.uv).r;
-    let uv = textureSample(uv_tex, nv12_sampler, in.uv).rg;
+    let y = textureSample(plane_a_tex, content_sampler, in.uv).r;
+    let uv = textureSample(plane_b_tex, content_sampler, in.uv).rg;
     let rgb = clamp(nv12_to_rgb(y, uv.x, uv.y, layer.conversion.y, layer.conversion.z), vec3f(0.0), vec3f(1.0));
     if layer.fx.y > 0.5 {
-        return shadow_output(in.local);
+        return person_shadow_output(in.local, in.uv);
     }
-    return shaped_output(rgb, layer.conversion.x, in.local);
+    let alpha = person_alpha(layer.conversion.x, in.uv);
+    return shaped_output(rgb, alpha, in.local);
 }
 
 struct ConvertParams {
@@ -1404,6 +1556,7 @@ mod tests {
             region: [0.0, 0.0, 1.0, 1.0],
             shape: None,
             shadow: None,
+            person: None,
         };
         let frame = compositor
             .render_nv12(64, 64, &[layer], false, true)
@@ -1445,6 +1598,7 @@ mod tests {
                 region: [0.0, 0.0, 1.0, 1.0],
                 shape: None,
                 shadow: None,
+                person: None,
             },
             VulkanLayer {
                 content: VulkanLayerContent::Bgra(BgraPlane {
@@ -1461,6 +1615,7 @@ mod tests {
                 region: [0.0, 0.0, 1.0, 1.0],
                 shape: None,
                 shadow: None,
+                person: None,
             },
         ];
         let frame = compositor
@@ -1497,6 +1652,7 @@ mod tests {
                 border_rgb: 0xffffff,
             }),
             shadow: None,
+            person: None,
         };
         let frame = compositor
             .render_nv12(64, 64, &[layer], false, true)
@@ -1537,6 +1693,7 @@ mod tests {
                 border_rgb: 0xffffff,
             }),
             shadow: None,
+            person: None,
         };
         let frame = compositor
             .render_nv12(64, 64, &[layer], false, true)
@@ -1568,6 +1725,7 @@ mod tests {
             region: [0.0, 0.0, 1.0, 1.0],
             shape: None,
             shadow: None,
+            person: None,
         };
         let shadow = VulkanLayer {
             content: VulkanLayerContent::Color(0),
@@ -1588,6 +1746,7 @@ mod tests {
                 blur: 6.0,
                 alpha: 0.8,
             }),
+            person: None,
         };
         let frame = compositor
             .render_nv12(64, 64, &[background, shadow], false, true)
@@ -1634,6 +1793,7 @@ mod tests {
             region: [0.0, 0.0, 1.0, 1.0],
             shape: None,
             shadow: None,
+            person: None,
         };
         let frame = compositor
             .render_nv12(16, 16, &[layer], false, true)
@@ -1642,6 +1802,68 @@ mod tests {
         assert!(
             (55..=72).contains(&out_y),
             "Y inesperado tras ida y vuelta NV12: {out_y}"
+        );
+    }
+    #[test]
+    fn person_mask_cuts_out_bgra_on_vulkan() {
+        let _serial = test_lock();
+        let _shared_guard = SharedGuard;
+        let Ok(mut compositor) = VulkanCompositor::new() else {
+            eprintln!("wgpu/Vulkan no disponible; se omite recorte de persona");
+            return;
+        };
+        let mut bgra = Vec::new();
+        for _ in 0..16 * 16 {
+            bgra.extend_from_slice(&[255, 0, 0, 255]); // azul opaco
+        }
+        let mut mask = vec![0u8; 16 * 16];
+        for row in mask.chunks_exact_mut(16) {
+            row[8..].fill(255);
+        }
+        let layers = [
+            VulkanLayer {
+                content: VulkanLayerContent::Color(0xff0000),
+                x: 0.0,
+                y: 0.0,
+                w: 16.0,
+                h: 16.0,
+                opacity: 1.0,
+                region: [0.0, 0.0, 1.0, 1.0],
+                shape: None,
+                shadow: None,
+                person: None,
+            },
+            VulkanLayer {
+                content: VulkanLayerContent::Bgra(BgraPlane {
+                    data: &bgra,
+                    width: 16,
+                    height: 16,
+                    stride: 64,
+                }),
+                x: 0.0,
+                y: 0.0,
+                w: 16.0,
+                h: 16.0,
+                opacity: 1.0,
+                region: [0.0, 0.0, 1.0, 1.0],
+                shape: None,
+                shadow: None,
+                person: Some(MaskPlane {
+                    data: &mask,
+                    width: 16,
+                    height: 16,
+                    stride: 16,
+                }),
+            },
+        ];
+        let frame = compositor
+            .render_nv12(16, 16, &layers, false, true)
+            .unwrap();
+        let left = frame.data[8 * 16 + 2];
+        let right = frame.data[8 * 16 + 13];
+        assert!(
+            left > right + 15,
+            "la máscara no recortó: izquierda {left}, derecha {right}"
         );
     }
 }

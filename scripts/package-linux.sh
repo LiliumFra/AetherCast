@@ -14,7 +14,7 @@ DEB=dist/Midulive-$VERSION-linux-$ARCH.deb
 rm -rf "$ROOT"
 mkdir -p "$ROOT/usr/bin" "$ROOT/usr/share/applications" "$ROOT/usr/share/doc/midulive" "$ROOT/DEBIAN" dist
 cp target/release/midulive "$ROOT/usr/bin/midulive"
-cp THIRD_PARTY_LICENSES.md LICENSE NOTICE.md TRADEMARKS.md "$ROOT/usr/share/doc/midulive/"
+cp THIRD_PARTY_LICENSES.md LICENSE NOTICE.md TRADEMARKS.md assets/SELFIE_SEGMENTER.md "$ROOT/usr/share/doc/midulive/"
 
 cat > "$ROOT/usr/share/applications/midulive.desktop" <<'EOF'
 [Desktop Entry]

@@ -8,7 +8,7 @@
 
 use super::sys::{
     BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE,
-    PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer,
+    PIXEL_FORMAT_NV12_VIDEO_RANGE, PIXEL_FORMAT_R8, PixelBuffer,
 };
 use crate::config::{
     ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain,
@@ -33,8 +33,7 @@ struct Shape {
 
 #[derive(Clone, Default)]
 struct LayerFx {
-    /// Máscara de la persona (quitar el fondo). Todavía no hay modelo Linux,
-    /// pero conservar el dato mantiene la misma semántica de composición que macOS.
+    /// Máscara R8 de la persona alineada con el contenido de la capa.
     person: Option<PixelBuffer>,
     /// Recorta a esta forma y dibuja su borde.
     shape: Option<Shape>,
@@ -348,9 +347,6 @@ impl Compositor {
         let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
         let region = source.crop.uv((iw, ih));
         let effects = &source.effects;
-        // La máscara de persona todavía no tiene modelo Linux; cuando exista se
-        // aplicará en la rasterización igual que en Metal. Conservar el argumento
-        // evita que esa integración cambie `compose_at`.
         let person = person.filter(|_| effects.remove_background);
         let radius = match effects.mask {
             Mask::None => 0.0,
@@ -472,7 +468,6 @@ impl Compositor {
     pub fn shows_twitch_alert(&self) -> bool {
         self.alert.is_some()
     }
-
 
     /// La salida zero-copy sólo es correcta cuando el codificador que recibirá
     /// este lienzo es Vulkan Video. El engine la activa por lienzo antes de
@@ -640,6 +635,24 @@ impl Compositor {
     }
 }
 
+struct PreparedMask {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+impl PreparedMask {
+    fn as_vulkan(&self) -> platform::vulkan_compositor::MaskPlane<'_> {
+        platform::vulkan_compositor::MaskPlane {
+            data: &self.data,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+        }
+    }
+}
+
 enum PreparedContent {
     Color(u32),
     GpuBgra {
@@ -725,6 +738,23 @@ fn align_copy_plane_rows(
         out[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
     }
     Some((out, aligned_stride))
+}
+
+fn prepare_mask(mask: &PixelBuffer) -> Option<PreparedMask> {
+    if mask.pixel_format() != PIXEL_FORMAT_R8 {
+        return None;
+    }
+    let lock = mask.lock_read()?;
+    let plane = lock.plane(0)?;
+    let width = mask.width();
+    let height = mask.height();
+    let (data, stride) = align_copy_plane_rows(plane.data, plane.stride, width, height)?;
+    Some(PreparedMask {
+        data,
+        width: width as u32,
+        height: height as u32,
+        stride,
+    })
 }
 
 fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
@@ -830,16 +860,23 @@ fn render_layers_vulkan(
         .filter(|layer| layer.w > 0.0 && layer.h > 0.0 && layer.opacity > 0.0)
         .collect();
     let mut prepared = Vec::with_capacity(visible.len());
+    let mut prepared_masks = Vec::with_capacity(visible.len());
     for layer in &visible {
         let Some(content) = prepare_content(&layer.content) else {
             return Err(VulkanRenderError::Unsupported);
         };
+        let mask = match &layer.fx.person {
+            Some(mask) => Some(prepare_mask(mask).ok_or(VulkanRenderError::Unsupported)?),
+            None => None,
+        };
         prepared.push(content);
+        prepared_masks.push(mask);
     }
     let gpu_layers: Vec<VulkanLayer<'_>> = visible
         .iter()
         .zip(&prepared)
-        .map(|(layer, content)| VulkanLayer {
+        .zip(&prepared_masks)
+        .map(|((layer, content), mask)| VulkanLayer {
             content: content.as_vulkan(),
             x: layer.x,
             y: layer.y,
@@ -861,6 +898,7 @@ fn render_layers_vulkan(
                 .fx
                 .shadow
                 .map(|(blur, alpha)| platform::vulkan_compositor::VulkanShadow { blur, alpha }),
+            person: mask.as_ref().map(PreparedMask::as_vulkan),
         })
         .collect();
     let (bt601, video_range) = match target {
@@ -1108,6 +1146,25 @@ fn sample(content: &LayerContent, u: f32, v: f32) -> Option<[u8; 4]> {
     }
 }
 
+fn sample_mask_plane(
+    mask: &PixelBuffer,
+    plane: &platform::cv::Plane<'_>,
+    u: f32,
+    v: f32,
+) -> Option<f32> {
+    if mask.pixel_format() != PIXEL_FORMAT_R8 {
+        return None;
+    }
+    let (w, h) = (mask.width(), mask.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let x = (u.clamp(0.0, 1.0) * (w - 1) as f32).round() as usize;
+    let y = (v.clamp(0.0, 1.0) * (h - 1) as f32).round() as usize;
+    let start = y.checked_mul(plane.stride)?.checked_add(x)?;
+    plane.data.get(start).map(|value| *value as f32 / 255.0)
+}
+
 fn rounded_box(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
     let radius = radius.clamp(0.0, half_w.min(half_h));
     let qx = px.abs() - half_w + radius;
@@ -1141,7 +1198,7 @@ fn shape_adjusted(
     if let Some((blur, shadow_alpha)) = layer.fx.shadow {
         let blur = blur.max(0.5);
         let coverage = 1.0 - smoothstep(-blur, blur, distance);
-        let alpha = coverage * shadow_alpha * layer.opacity.clamp(0.0, 1.0);
+        let alpha = coverage * shadow_alpha * source_alpha;
         return (alpha > 0.0).then_some(([0.0, 0.0, 0.0], alpha));
     }
     let Some(shape) = layer.fx.shape else {
@@ -1170,6 +1227,8 @@ fn shape_adjusted(
 }
 
 fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer) {
+    let person_lock = layer.fx.person.as_ref().and_then(PixelBuffer::lock_read);
+    let person_plane = person_lock.as_ref().and_then(|lock| lock.plane(0));
     let x0 = layer.x.floor().max(0.0) as usize;
     let y0 = layer.y.floor().max(0.0) as usize;
     let x1 = (layer.x + layer.w).ceil().min(width as f32) as usize;
@@ -1187,7 +1246,13 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
             let Some([r, g, b, a]) = sample(&layer.content, u, v) else {
                 continue;
             };
-            let base_alpha = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
+            let mut base_alpha = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
+            if let (Some(mask), Some(plane)) = (&layer.fx.person, &person_plane) {
+                let Some(person) = sample_mask_plane(mask, plane, u, v) else {
+                    continue;
+                };
+                base_alpha *= person;
+            }
             let rgbf = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
             let Some((srgb, sa)) = shape_adjusted(layer, rgbf, base_alpha, local_x, local_y) else {
                 continue;
@@ -1328,6 +1393,11 @@ mod tests {
     use super::*;
     use crate::config::{Mask, Source, SourceKind};
 
+    fn vulkan_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap()
+    }
+
     fn bgra_frame(width: u32, height: u32, rgba: [u8; 4]) -> PixelBuffer {
         let pool = BufferPool::new(width, height, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap();
         let mut out = pool.next_mut().unwrap();
@@ -1400,6 +1470,7 @@ mod tests {
 
     #[test]
     fn vulkan_renderer_draws_shape_effects_when_available() {
+        let _serial = vulkan_test_lock();
         let Some(resources) = GpuResources::prepare() else {
             return;
         };
@@ -1444,5 +1515,142 @@ mod tests {
             (50..=80).contains(&center),
             "centro Vulkan inesperado: {center}"
         );
+        drop(compositor);
+        platform::vulkan_shared::shutdown();
+    }
+
+    fn r8_half_mask(width: u32, height: u32) -> PixelBuffer {
+        let pool = BufferPool::new(width, height, PIXEL_FORMAT_R8, ColorMatrix::Bt709).unwrap();
+        let mut out = pool.next_mut().unwrap();
+        {
+            let mut lock = out.lock().unwrap();
+            let mut plane = lock.plane_mut(0).unwrap();
+            for y in 0..height as usize {
+                let row = plane.row_mut(y, width as usize).unwrap();
+                row[..width as usize / 2].fill(0);
+                row[width as usize / 2..].fill(255);
+            }
+        }
+        out.into_shared()
+    }
+
+    fn cutout_layers() -> Vec<Layer> {
+        let background = layer(LayerContent::Color(0xff0000), 0.0, 0.0, 16.0, 16.0, 1.0);
+        let mut foreground = layer(
+            LayerContent::Frame(bgra_frame(16, 16, [0, 0, 255, 255])),
+            0.0,
+            0.0,
+            16.0,
+            16.0,
+            1.0,
+        );
+        foreground.fx.person = Some(r8_half_mask(16, 16));
+        vec![background, foreground]
+    }
+
+    #[test]
+    fn cpu_renderer_applies_person_cutout() {
+        let out = render_layers(&cutout_layers(), 16, 16, Target::Program).unwrap();
+        let left = luma(&out, 2, 8);
+        let right = luma(&out, 13, 8);
+        assert!(
+            left > right + 15,
+            "la máscara CPU no recortó: izquierda {left}, derecha {right}"
+        );
+    }
+
+    #[test]
+    fn vulkan_renderer_applies_person_cutout_when_available() {
+        let _serial = vulkan_test_lock();
+        let Some(resources) = GpuResources::prepare() else {
+            return;
+        };
+        if resources.vulkan.is_none() {
+            return;
+        }
+        let mut compositor = Compositor::new(resources);
+        compositor.set_canvas(16, 16);
+        let out = compositor
+            .render(&cutout_layers(), Target::Program)
+            .unwrap();
+        let left = luma(&out, 2, 8);
+        let right = luma(&out, 13, 8);
+        assert!(
+            left > right + 15,
+            "la máscara Vulkan no recortó: izquierda {left}, derecha {right}"
+        );
+        drop(compositor);
+        platform::vulkan_shared::shutdown();
+    }
+
+    fn nv12_frame(width: u32, height: u32, luma: u8, cb: u8, cr: u8) -> PixelBuffer {
+        let pool = BufferPool::new(
+            width,
+            height,
+            PIXEL_FORMAT_NV12_VIDEO_RANGE,
+            ColorMatrix::Bt709,
+        )
+        .unwrap();
+        let mut out = pool.next_mut().unwrap();
+        {
+            let mut lock = out.lock().unwrap();
+            {
+                let mut plane = lock.plane_mut(0).unwrap();
+                for y in 0..height as usize {
+                    plane.row_mut(y, width as usize).unwrap().fill(luma);
+                }
+            }
+            {
+                let mut plane = lock.plane_mut(1).unwrap();
+                for y in 0..height.div_ceil(2) as usize {
+                    let row = plane.row_mut(y, width.div_ceil(2) as usize * 2).unwrap();
+                    for px in row.chunks_exact_mut(2) {
+                        px[0] = cb;
+                        px[1] = cr;
+                    }
+                }
+            }
+        }
+        out.into_shared()
+    }
+
+    #[test]
+    fn vulkan_renderer_accepts_person_cutout_on_nv12_input() {
+        let _serial = vulkan_test_lock();
+        let Some(resources) = GpuResources::prepare() else {
+            return;
+        };
+        let Some(vulkan) = resources.vulkan.clone() else {
+            return;
+        };
+        let background = layer(LayerContent::Color(0xff0000), 0.0, 0.0, 16.0, 16.0, 1.0);
+        let mut foreground = layer(
+            // Azul BT.709 en rango vídeo; sólo importa el contraste de luma.
+            LayerContent::Frame(nv12_frame(16, 16, 32, 239, 118)),
+            0.0,
+            0.0,
+            16.0,
+            16.0,
+            1.0,
+        );
+        foreground.fx.person = Some(r8_half_mask(16, 16));
+        let layers = vec![background, foreground];
+        let out = match render_layers_vulkan(&vulkan, &layers, 16, 16, Target::Program, false) {
+            Ok(out) => out,
+            Err(VulkanRenderError::Unsupported) => {
+                panic!("Vulkan rechazó una máscara de persona sobre NV12")
+            }
+            Err(VulkanRenderError::Failed(error)) => {
+                panic!("Vulkan falló con NV12+máscara: {error}")
+            }
+        };
+        let left = luma(&out, 2, 8);
+        let right = luma(&out, 13, 8);
+        assert!(
+            left > right + 10,
+            "la máscara Vulkan/NV12 no recortó: izquierda {left}, derecha {right}"
+        );
+        drop(vulkan);
+        platform::vulkan_shared::shutdown();
     }
 }
