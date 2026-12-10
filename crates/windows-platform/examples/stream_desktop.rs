@@ -2,14 +2,14 @@
 //! Explicit opt-in SDR monitor/audio -> local RTMP diagnostic.
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use aethercast_windows_platform::{
+    use midulive_windows_platform::{
         audio::{AudioCapture, Pcm16Converter, endpoints},
         clock::QpcClock,
         graphics::{DesktopCapture, displays},
         recording::{AudioSettings, VideoSettings},
         stream::VideoPublisher,
     };
-    use aethercast_portable_core::audio_timeline::packet_span;
+    use midulive_portable_core::audio_timeline::packet_span;
     use std::time::{Duration, Instant};
     let mut args = std::env::args_os().skip(1);
     let outputs = displays()?;
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some((capture,converter,config))
     } else { None };
     let mut writer=VideoPublisher::connect_with_audio(
-        &format!("rtmp://127.0.0.1:{port}/live"),"aethercast-desktop",settings,audio.as_ref().map(|a|a.2)
+        &format!("rtmp://127.0.0.1:{port}/live"),"midulive-desktop",settings,audio.as_ref().map(|a|a.2)
     )?;
     let clock = QpcClock::new()?;
     let origin = clock.now_100ns()?;
