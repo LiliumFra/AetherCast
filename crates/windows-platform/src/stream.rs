@@ -96,5 +96,8 @@ fn flush(client:&mut RtmpClient,queue:&mut Interleaver,finished:bool)->Result<()
         client.queue_media(&packet);
         client.flush_pending()?;
     }
+    if queue.pending_span_ms()>2000{
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"media queue exceeded 2 seconds").into())
+    }
     client.poll_incoming()?;Ok(())
 }
