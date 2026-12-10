@@ -27,6 +27,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked -p aethercast-portable-core
+      - name: Windows native DXGI tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p aethercast-windows-platform
+      - name: Windows native GPU diagnostic
+        if: runner.os == 'Windows'
+        run: cargo run --locked -p aethercast-windows-platform --example gpu_probe
   macos-regression:
     runs-on: macos-15
     timeout-minutes: 60
