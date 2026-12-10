@@ -25,6 +25,7 @@ The Linux port keeps the same engine API and confines FFI/unsafe code to `crates
 - PipeWire video currently copies MemFd/SHM or mappable DMA-BUF frames to CPU memory. The intended zero-copy path is DMA-BUF import into the Vulkan compositor and direct use by a VAAPI/Vulkan Video encoder; neither the Vulkan compositor nor hardware encoder is implemented yet.
 - OpenH264 is a development fallback, not the licensing decision for a production codec. OpenH264 itself is BSD-licensed, but Cisco's patent-license promise applies to Cisco's prebuilt binaries; a self-compiled distributed binary needs separate legal review. Releases should prefer VAAPI/Vulkan Video or load Cisco's official binary explicitly. Do not treat the current fallback as confirmation that patent obligations are covered.
 - Browser sources, media-file playback, background removal/segmentation, HEVC and persistent portal source enumeration remain pending. Linux preview painting works through a CPU conversion rather than a shared GPU texture. The portal may ask the user to choose the screen/window when capture starts.
+- Known rendering risk: in an Ubuntu 22.04 headless VM, GPUI on X11 selected llvmpipe/Vulkan and the window stayed transparent even though Wayland+Vulkan and X11+GL rendered correctly. This needs investigation before calling X11 support complete; it is a GPUI/wgpu presentation issue separate from the Vulkan compositor planned for the engine.
 
 ## Platform credentials
 
