@@ -40,6 +40,9 @@ impl WindowCapture{
         let item:GraphicsCaptureItem=unsafe{interop.CreateForWindow(HWND(selected.handle as *mut _))?};
         let size=item.Size()?;
         if size.Width<=0||size.Height<=0{return Err(Error::from_hresult(E_INVALIDARG))}
+        let multithread:windows::Win32::Graphics::Direct3D11::ID3D11Multithread=graphics.device.cast()?;
+        // SAFETY: enable serialization for the WGC worker and our D3D context.
+        unsafe{multithread.SetMultithreadProtected(true);}
         let dxgi:IDXGIDevice=graphics.device.cast()?;
         // SAFETY: live owned D3D/DXGI device, no raw borrowed pointer.
         let device:IDirect3DDevice=unsafe{CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?}.cast()?;
@@ -55,6 +58,10 @@ impl WindowCapture{
         let capture=Self{session,pool,item,device,context,graphics,size:(size.Width,size.Height),cached:None,closed,close_token,_apartment:apartment};
         capture.session.StartCapture()?;
         Ok(capture)
+    }
+    pub fn latest_gpu_nv12(&mut self)->Result<crate::gpu_video::Nv12Surface>{
+        let source=self.cached.as_ref().ok_or_else(||Error::from_hresult(E_POINTER))?;
+        crate::gpu_video::convert(&self.graphics.device,&self.context,source)
     }
     /// Nonblocking poll. On resize, recreate the frame pool and discard the
     /// transition frame. No underlying frame-pool texture escapes its guard.
