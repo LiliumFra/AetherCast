@@ -374,6 +374,16 @@ struct AudioSessions {
     system: Option<CaptureSessionHandle>,
 }
 
+#[cfg(target_os = "linux")]
+fn nvenc_hevc_available() -> bool {
+    platform::nvenc::hevc_available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nvenc_hevc_available() -> bool {
+    false
+}
+
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
@@ -1020,8 +1030,8 @@ impl Engine {
         #[cfg(target_os = "macos")]
         let kind = out.record_codec.encoder_kind();
         #[cfg(target_os = "linux")]
-        let kind = if out.record_codec == crate::config::RecordCodec::Hevc {
-            log::warn!("HEVC aún no está disponible en Linux; la grabación usa H.264 hasta integrar Vulkan Video");
+        let kind = if out.record_codec == crate::config::RecordCodec::Hevc && !nvenc_hevc_available() {
+            log::warn!("HEVC/NVENC no está disponible en Linux; la grabación usa H.264");
             EncoderKind::H264Hardware
         } else {
             out.record_codec.encoder_kind()
@@ -2203,7 +2213,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
     use crate::config::{RecordCodec, RecordQuality};
     let files = tempfile::tempdir().unwrap();
     for (codec, expected_kind) in [
-        (RecordCodec::Hevc, if cfg!(target_os = "linux") { EncoderKind::H264Hardware } else { EncoderKind::HevcHardware }),
+        (RecordCodec::Hevc, if cfg!(target_os = "linux") && !nvenc_hevc_available() { EncoderKind::H264Hardware } else { EncoderKind::HevcHardware }),
         (RecordCodec::H264, EncoderKind::H264Hardware),
     ] {
         let mut cfg = Config::default();

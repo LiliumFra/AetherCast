@@ -1,6 +1,6 @@
 //! Codificador de vídeo en Linux.
 //!
-//! Punto de integración del backend OpenH264/VAAPI/Vulkan Video. La primera
+//! Punto de integración del backend OpenH264/NVENC/Vulkan Video. La primera
 //! etapa conserva exactamente la API del codificador de macOS para que el engine
 //! sea multiplataforma; las sesiones fallan de forma explícita hasta añadir el
 //! backend real en `crates/platform`.
@@ -157,15 +157,28 @@ impl VideoEncoder {
         sink: PacketSink,
         keyframes: Arc<KeyframeClock>,
     ) -> Result<Self> {
-        if cfg.kind == EncoderKind::HevcHardware {
-            bail!("HEVC por hardware aún no está disponible en Linux; requiere VAAPI o Vulkan Video");
-        }
-        // En NVIDIA, H264Hardware usa NVENC. En el resto conservamos OpenH264
+        // En NVIDIA, H264/HEVC hardware usa NVENC. H.264 conserva OpenH264
         // como fallback explícito hasta completar el backend multi-vendor de
         // Vulkan Video; así una configuración macOS sigue abriendo en Linux.
         let high_profile = cfg.profile == H264Profile::High;
         let mut backend = None;
-        if cfg.kind == EncoderKind::H264Hardware {
+        if cfg.kind == EncoderKind::HevcHardware {
+            match platform::nvenc::NvencEncoder::new_hevc(
+                cfg.width,
+                cfg.height,
+                cfg.fps,
+                cfg.bitrate_kbps,
+                cfg.keyframe_sec,
+                cfg.rate_control == RateControl::Abr,
+                cfg.real_time,
+            ) {
+                Ok(encoder) => {
+                    log::info!("HEVC Linux: codificación NVENC por hardware activa");
+                    backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                }
+                Err(error) => bail!("HEVC hardware no está disponible en esta máquina Linux (NVENC: {error}); Vulkan Video multi-vendor aún está pendiente"),
+            }
+        } else if cfg.kind == EncoderKind::H264Hardware {
             let profile = match cfg.profile {
                 H264Profile::Baseline => platform::nvenc::NvencH264Profile::Baseline,
                 H264Profile::Main => platform::nvenc::NvencH264Profile::Main,
@@ -260,7 +273,7 @@ impl VideoEncoder {
         let encoded = match encoded {
             Ok(encoded) => encoded,
             Err(error) => {
-                log::warn!("H.264 Linux: {error}");
+                log::warn!("vídeo Linux: {error}");
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -269,11 +282,12 @@ impl VideoEncoder {
             // Frame omitido por control de bitrate: no es un fallo del pipeline.
             return true;
         }
+        let hevc = self.cfg.kind.is_hevc();
         if let Some(config) = encoded.config {
-            (self.sink)(flv::video_sequence_header_track(&config, false, self.track));
+            (self.sink)(flv::video_sequence_header_track(&config, hevc, self.track));
         }
         let len = encoded.avcc.len();
-        let Some(packet) = flv::video_frame_track(len, encoded.keyframe, pts_ms as u32, 0, false, self.track, |dst| {
+        let Some(packet) = flv::video_frame_track(len, encoded.keyframe, pts_ms as u32, 0, hevc, self.track, |dst| {
             dst.extend_from_slice(&encoded.avcc);
             true
         }) else {

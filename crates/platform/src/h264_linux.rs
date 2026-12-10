@@ -1,6 +1,6 @@
 //! H.264 por software en Linux mediante OpenH264.
 //!
-//! Es el fallback CPU del backend VAAPI/Vulkan Video. La conversión NV12→I420
+//! Es el fallback CPU de los backends hardware NVENC/Vulkan Video. La conversión NV12→I420
 //! es temporal: el camino Vulkan/DMA-BUF alimentará al codificador hardware sin
 //! copias. Todo el uso de OpenH264 queda encapsulado aquí.
 
