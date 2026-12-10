@@ -1,78 +1,53 @@
-<p align="center">
-  <img src="docs/icon.png" width="128" height="128" alt="Midulive icon">
-</p>
+# AetherCast
 
-<h1 align="center">Midulive</h1>
+**One studio. Every platform.**
 
-<p align="center">
-  <b>Go live everywhere at once. Native on macOS, light on your Mac.</b><br>
-  A native alternative to OBS, written in Rust.
-</p>
+AetherCast is an independent, native Rust streaming and audiovisual production project based on [Midulive](https://github.com/midudev/midulive). Its goal is hardware-accelerated live production on Windows and macOS, with Linux as a future target.
 
-<p align="center">
-  <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
-  &nbsp;·&nbsp;
-  <a href="docs/GUIDE.md">Guide</a>
-  &nbsp;·&nbsp;
-  <a href="docs/DEVELOPMENT.md">Build from source</a>
-</p>
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+[![Development](https://img.shields.io/badge/status-in%20development-orange.svg)](https://github.com/LiliumFra/AetherCast/pull/1)
 
-<p align="center">
-  <img src="docs/screenshot.png" alt="Midulive with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
-</p>
+> **Development preview — not a downloadable Windows application.** The upstream macOS application is preserved in source form; AetherCast branding, native Windows backends and installation packages are not complete. No AetherCast performance claims or supported releases have been established.
 
-## Features
+## Platform status
 
-- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
-- **Horizontal and vertical at the same time**: a second 9:16 canvas with its own layout for TikTok, Instagram and YouTube Shorts.
-- **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
-- **Sources**: screen, window, camera, mic, images, video, text, countdowns, web pages and on-screen chat.
-- **Camera background removal** without a green screen, on the Neural Engine.
-- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
-- **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
-- In **English and Spanish**.
+| Platform | Current status |
+| --- | --- |
+| Windows 10/11 x64 | Native application port in development; protocol CI targets Windows Server |
+| macOS 14+ (Apple Silicon) | Upstream source retained; fork regression testing pending |
+| Linux | Portable protocol testing; desktop application planned |
+| Windows ARM64 | Future target |
 
-## Light by design
+## Product direction
 
-Midulive vs OBS Studio, streaming the same scene (4K screen, 4K camera, microphone and a web overlay):
+The inherited engine includes scene and source composition, multistream RTMP/RTMPS, independent horizontal and vertical canvases, MP4/FLV recording, adaptive bitrate, reconnecting destinations, Twitch and YouTube integration, chat, media and browser sources, camera background removal and OBS configuration import. These are inherited macOS features, not verified Windows features.
 
-|                    | Midulive     | OBS Studio 33 | Midulive uses |
-| ------------------ | ------------ | ------------- | ------------- |
-| CPU (one core)     | **27 %**     | 37 %          | 27 % less     |
-| Memory             | **659 MB**   | 1,579 MB      | 58 % less     |
-| GPU time           | **73 ms/s**  | 120 ms/s      | 39 % less     |
-| Threads            | **46**       | 131           | 65 % less     |
+The Windows port aims to preserve this behavior using native capture, GPU compositing, hardware encoding and WASAPI audio. A complete application should not require Electron or OBS. Hardware compatibility and performance must be measured, not assumed.
 
-<sub>Apple M4 Max. H.264 1080p30 at 6000 kbps CBR, hardware encoder, to a local RTMP server; average of 60 s. OBS Studio 33.0.3 with the OpenGL renderer; web overlay processes included.</sub>
-
-Video never touches the CPU: capture, compositing (Metal), preview and hardware encoding (VideoToolbox) share the same GPU buffers. When nothing on screen changes, nothing is redrawn. No Electron, no Chromium, no ffmpeg.
-
-## Install
-
-1. Download the latest `Midulive-…-macos-arm64.zip` from [Releases](https://github.com/midudev/midulive/releases/latest).
-2. Unzip it and move **Midulive** to Applications.
-3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.
-
-Requires macOS 14 or later on Apple Silicon.
-
-## Build from source
+## Development
 
 ```sh
-git clone https://github.com/midudev/midulive && cd midulive
-cargo run --release
+git clone https://github.com/LiliumFra/AetherCast.git
+cd AetherCast
+git remote add upstream https://github.com/midudev/midulive.git
+git switch port/windows-foundation
+cargo test --locked -p aethercast-portable-core
 ```
 
-Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).
+The original macOS application can be built for development on macOS 14+ with stable Rust using `cargo run --release -p midulive`. The current binary still uses the upstream name; do not distribute it as AetherCast.
 
-## Thanks
+- [Windows port and verification backlog](https://github.com/LiliumFra/AetherCast/blob/port/windows-foundation/docs/WINDOWS_PORT.md)
+- [Developer guide](docs/DEVELOPMENT.md)
+- [Inherited macOS user guide](docs/GUIDE.md)
+- [Development pull request](https://github.com/LiliumFra/AetherCast/pull/1)
+- [Continuous integration](https://github.com/LiliumFra/AetherCast/actions)
 
-To [OBS Studio](https://obsproject.com) and everyone who has built it over the years. For more than a decade they have made live streaming free and open for everyone, and their work is the bar every streaming app is measured against. Midulive is an independent project that shares no code with OBS Studio, but it owes a lot to the path they opened. Thank you.
+## Contributing
 
-## License
+Keep changes small and tested. Preserve working macOS behavior, avoid duplicate implementations and isolate native FFI. Report the OS, hardware, driver version, reproduction steps and relevant logs; remove tokens, stream keys and personal information before sharing logs.
 
-Midulive is free software under the [GNU GPL v3](LICENSE), with two [additional terms](NOTICE.md):
+## License and acknowledgments
 
-- **Credit**: anything built from Midulive must say *"Based on Midulive by midudev"* in its About window.
-- **Name and icon**: forks need their own name and icon. See [TRADEMARKS.md](TRADEMARKS.md).
+Based on Midulive by midudev (https://github.com/midudev/midulive).
 
-Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Platform logos are trademarks of their owners.
+AetherCast is distributed under [GPL-3.0-only](LICENSE), subject to the preserved [additional notices](NOTICE.md) and [trademark policy](TRADEMARKS.md). Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The project is independent and is not endorsed by midudev. Upstream names and icons are retained only where necessary for development history and must not be used to brand modified releases.
