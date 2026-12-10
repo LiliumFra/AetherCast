@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Native camera and file video sources, synchronous decoded NV12 frames.
+use std::{os::windows::ffi::OsStrExt,path::Path};
+use windows::core::{Error,Interface,PCWSTR,Result,GUID};
+use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use crate::recording::{MediaRuntime,BufferLock};
+
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct CameraInfo{pub name:String,pub symbolic_link:String}
+struct Activations{ptr:*mut Option<IMFActivate>,count:u32}
+impl Drop for Activations{
+    fn drop(&mut self){
+        if !self.ptr.is_null(){
+            // SAFETY: MF transferred count initialized COM slots and task memory.
+            unsafe{
+                for i in 0..self.count as usize{std::ptr::drop_in_place(self.ptr.add(i));}
+                CoTaskMemFree(Some(self.ptr.cast()));
+            }
+        }
+    }
+}
+fn attributes(capacity:u32)->Result<IMFAttributes>{
+    let mut attrs=None;
+    // SAFETY: initialized MF runtime; writable option.
+    unsafe{MFCreateAttributes(&mut attrs,capacity)?}
+    attrs.ok_or_else(||Error::from_hresult(E_POINTER))
+}
+fn camera_attributes()->Result<IMFAttributes>{
+    let attrs=attributes(2)?;
+    // SAFETY: owned attributes and valid keys.
+    unsafe{attrs.SetGUID(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)?;}
+    Ok(attrs)
+}
+fn string(attrs:&IMFAttributes,key:&GUID)->Result<String>{
+    // SAFETY: live interface, bounded buffer and valid key.
+    unsafe{
+        let len=attrs.GetStringLength(key)?;
+        if len>32768{return Err(Error::from_hresult(E_INVALIDARG))}
+        let mut buf=vec![0u16;len as usize+1];
+        let mut actual=0;
+        attrs.GetString(key,&mut buf,Some(&mut actual))?;
+        let slice=buf.get(..actual as usize).ok_or_else(||Error::from_hresult(E_FAIL))?;
+        String::from_utf16(slice).map_err(|_|Error::from_hresult(E_INVALIDARG))
+    }
+}
+/// Metadata only; does not activate cameras.
+pub fn cameras()->Result<Vec<CameraInfo>>{
+    let _runtime=MediaRuntime::new()?;
+    let attrs=camera_attributes()?;
+    let (mut ptr,mut count)=(std::ptr::null_mut(),0);
+    // SAFETY: valid attributes and writable outputs.
+    unsafe{MFEnumDeviceSources(&attrs,&mut ptr,&mut count)?;}
+    let array=Activations{ptr,count};
+    if count==0{return Ok(Vec::new())}
+    if ptr.is_null(){return Err(Error::from_hresult(E_POINTER))}
+    // SAFETY: array guard keeps all initialized slots alive.
+    let slots=unsafe{std::slice::from_raw_parts(array.ptr,count as usize)};
+    slots.iter().map(|s|{
+        let a=s.as_ref().ok_or_else(||Error::from_hresult(E_POINTER))?;
+        Ok(CameraInfo{name:string(a,&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)?,symbolic_link:string(a,&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)?})
+    }).collect()
+}
+struct Source(IMFMediaSource);
+impl Drop for Source{
+    fn drop(&mut self){
+        // SAFETY: this guard owns an explicitly opened device; shutdown after reader drops.
+        let _=unsafe{self.0.Shutdown()};
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct VideoFormat{pub width:u32,pub height:u32,pub fps_numerator:u32,pub fps_denominator:u32,stride:u32}
+impl VideoFormat{
+    fn bytes(self)->usize{self.width as usize*self.height as usize*3/2}
+}
+pub struct VideoFrame{pub time_100ns:i64,pub format:VideoFormat,pub nv12:Vec<u8>}
+pub enum ReadFrame{Frame(VideoFrame),Gap,End}
+pub struct VideoSource{
+    reader:IMFSourceReader,
+    // Device source shutdown follows reader release.
+    _source:Option<Source>,
+    format:VideoFormat,
+    ended:bool,
+    _runtime:MediaRuntime,
+}
+const VIDEO:u32=MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+impl VideoSource{
+    /// Open only an explicitly selected current camera symbolic link.
+    pub fn open_camera(selected:&CameraInfo)->Result<Self>{
+        let runtime=MediaRuntime::new()?;
+        if !cameras()?.iter().any(|c|c.symbolic_link==selected.symbolic_link){
+            return Err(Error::from_hresult(E_INVALIDARG))
+        }
+        let attrs=camera_attributes()?;
+        let wide:Vec<_>=selected.symbolic_link.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: validated current symbolic link, live NUL-terminated buffer.
+        let source=Source(unsafe{
+            attrs.SetString(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,PCWSTR(wide.as_ptr()))?;
+            MFCreateDeviceSource(&attrs)?
+        });
+        // SAFETY: live owned media source, synchronous reader.
+        let reader=unsafe{MFCreateSourceReaderFromMediaSource(&source.0,None::<&IMFAttributes>)?};
+        Self::configure(reader,Some(source),runtime)
+    }
+    /// Explicit filesystem file, no URL source resolver or implicit network URL.
+    /// A mounted or redirected filesystem may itself be remote.
+    pub fn open_file(path:&Path)->Result<Self>{
+        let path=path.canonicalize().map_err(|_|Error::from_hresult(E_INVALIDARG))?;
+        if !path.is_file(){return Err(Error::from_hresult(E_INVALIDARG))}
+        let wide:Vec<_>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let runtime=MediaRuntime::new()?;
+        // SAFETY: terminated local filesystem path, read-only existing file.
+        let reader=unsafe{
+            let stream=MFCreateFile(MF_ACCESSMODE_READ,MF_OPENMODE_FAIL_IF_NOT_EXIST,MF_FILEFLAGS_NONE,PCWSTR(wide.as_ptr()))?;
+            MFCreateSourceReaderFromByteStream(&stream,None::<&IMFAttributes>)?
+        };
+        Self::configure(reader,None,runtime)
+    }
+    fn configure(reader:IMFSourceReader,source:Option<Source>,runtime:MediaRuntime)->Result<Self>{
+        // Put resources in final drop order before any fallible configuration.
+        let mut this=Self{reader,_source:source,format:VideoFormat{width:0,height:0,fps_numerator:0,fps_denominator:0,stride:0},ended:false,_runtime:runtime};
+        // SAFETY: owned synchronous reader; explicitly disable all other tracks.
+        unsafe{
+            this.reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32,false)?;
+            this.reader.SetStreamSelection(VIDEO,true)?;
+            let media=MFCreateMediaType()?;
+            media.SetGUID(&MF_MT_MAJOR_TYPE,&MFMediaType_Video)?;
+            media.SetGUID(&MF_MT_SUBTYPE,&MFVideoFormat_NV12)?;
+            this.reader.SetCurrentMediaType(VIDEO,None,&media)?;
+        }
+        this.format=this.read_format()?;
+        Ok(this)
+    }
+    fn read_format(&self)->Result<VideoFormat>{
+        // SAFETY: live configured reader and known attribute types.
+        unsafe{
+            let media=self.reader.GetCurrentMediaType(VIDEO)?;
+            if media.GetGUID(&MF_MT_SUBTYPE)?!=MFVideoFormat_NV12{return Err(Error::from_hresult(E_INVALIDARG))}
+            let size=media.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let width=(size>>32) as u32;let height=size as u32;
+            let rate=media.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
+            let stride=media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width);
+            if !(2..=7680).contains(&width)||!(2..=4320).contains(&height)||width%2!=0||height%2!=0||stride<width||stride>32768{
+                return Err(Error::from_hresult(E_INVALIDARG))
+            }
+            Ok(VideoFormat{width,height,fps_numerator:(rate>>32) as u32,fps_denominator:rate as u32,stride})
+        }
+    }
+    pub fn format(&self)->VideoFormat{self.format}
+    /// Synchronous read may block on a camera driver. Run on a dedicated worker.
+    /// The returned frame owns its bytes and original source timestamp.
+    pub fn read(&mut self)->Result<ReadFrame>{
+        if self.ended{return Ok(ReadFrame::End)}
+        let (mut flags,mut time,mut sample)=(0,0,None);
+        // SAFETY: owned reader, writable outputs, no concurrent read.
+        unsafe{self.reader.ReadSample(VIDEO,0,None,Some(&mut flags),Some(&mut time),Some(&mut sample))?;}
+        if flags&MF_SOURCE_READERF_ERROR.0 as u32!=0{return Err(Error::from_hresult(E_FAIL))}
+        if flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32!=0{self.format=self.read_format()?;}
+        if flags&MF_SOURCE_READERF_ENDOFSTREAM.0 as u32!=0{self.ended=true;}
+        let Some(sample)=sample else{return Ok(if self.ended{ReadFrame::End}else{ReadFrame::Gap})};
+        let mut nv12=vec![0;self.format.bytes()];
+        // SAFETY: sample owns its media buffers. Only initialized contiguous
+        // bytes are copied, and every successful Lock is balanced.
+        unsafe{
+            let buffer=sample.ConvertToContiguousBuffer()?;
+            if let Ok(two_d)=buffer.cast::<IMF2DBuffer>(){
+                if two_d.GetContiguousLength()? as usize!=nv12.len(){return Err(Error::from_hresult(E_INVALIDARG))}
+                two_d.ContiguousCopyTo(&mut nv12)?;
+            }else{
+                // Linear buffer: accept only an exact tightly packed layout.
+                if self.format.stride!=self.format.width{return Err(Error::from_hresult(E_INVALIDARG))}
+                let (mut ptr,mut capacity,mut length)=(std::ptr::null_mut(),0,0);
+                buffer.Lock(&mut ptr,Some(&mut capacity),Some(&mut length))?;
+                let lock=BufferLock{buffer:&buffer,active:true};
+                if ptr.is_null()||length>capacity||length as usize!=nv12.len(){return Err(Error::from_hresult(E_INVALIDARG))}
+                nv12.copy_from_slice(std::slice::from_raw_parts(ptr,length as usize));
+                lock.unlock()?;
+            }
+        }
+        Ok(ReadFrame::Frame(VideoFrame{time_100ns:time,format:self.format,nv12}))
+    }
+}
