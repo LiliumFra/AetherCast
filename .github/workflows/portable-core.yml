@@ -35,6 +35,9 @@ jobs:
       - name: Compile integrated recording diagnostic (no recording)
         if: runner.os == 'Windows'
         run: cargo build --locked -p aethercast-windows-platform --examples
+      - name: Compile opt-in GPUI studio (no launch)
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p aethercast-windows-platform --features studio-ui --example studio_ui
       - name: Enumerate registered hardware codec candidates
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example capabilities
