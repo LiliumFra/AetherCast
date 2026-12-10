@@ -223,3 +223,94 @@ impl Drop for AudioCapture {
         let _ = unsafe { self.client.Stop() };
     }
 }
+
+/// Decode common native WASAPI layouts into little-endian PCM16 at the
+/// original rate/channel count. No resampling or downmixing is performed.
+#[derive(Clone, Copy, Debug)]
+pub struct Pcm16Converter {
+    channels: u16,
+    bytes_per_sample: usize,
+    float: bool,
+}
+impl Pcm16Converter {
+    pub fn new(format: &AudioFormat) -> Result<Self> {
+        let tag = if format.format_tag == 0xfffe {
+            let extension = format.wave_format.get(18..40).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+            let valid = u16::from_le_bytes([extension[0],extension[1]]);
+            if valid == 0 || valid > format.bits_per_sample { return Err(Error::from_hresult(E_INVALIDARG)); }
+            // KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT share the standard GUID tail.
+            let guid = &extension[6..22];
+            if guid[4..] != [0,0,16,0,128,0,0,170,0,56,155,113] || guid[1..4] != [0,0,0] {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+            u16::from(guid[0])
+        } else { format.format_tag };
+        let float = tag == 3 && format.bits_per_sample == 32;
+        if !float && !(tag == 1 && [8,16,24,32].contains(&format.bits_per_sample)) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let bytes_per_sample = usize::from(format.bits_per_sample / 8);
+        if ![1,2].contains(&format.channels) || usize::from(format.block_align) != usize::from(format.channels) * bytes_per_sample {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        Ok(Self { channels:format.channels,bytes_per_sample,float })
+    }
+    /// Preserve frame count, including native silence, and reject malformed
+    /// packet lengths before reading. Non-finite floats are replaced by zero.
+    pub fn convert(&self, packet: &AudioPacket, output: &mut Vec<u8>) -> Result<()> {
+        let samples = usize::try_from(packet.frames).ok().and_then(|n| n.checked_mul(usize::from(self.channels)))
+            .filter(|n| *n <= 2_000_000).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        if !packet.silent && packet.data.len() != samples * self.bytes_per_sample {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        output.resize(samples * 2, 0);
+        if packet.silent { output.fill(0); return Ok(()); }
+        for (sample,dest) in packet.data.chunks_exact(self.bytes_per_sample).zip(output.chunks_exact_mut(2)) {
+            let value = if self.float {
+                let x = f32::from_le_bytes([sample[0],sample[1],sample[2],sample[3]]);
+                if x.is_finite() { (x.clamp(-1.0,1.0)*32768.0).round().clamp(-32768.0,32767.0) as i16 } else { 0 }
+            } else {
+                match self.bytes_per_sample {
+                    1 => (i16::from(sample[0])-128)*256,
+                    2 => i16::from_le_bytes([sample[0],sample[1]]),
+                    3 => i16::from_le_bytes([sample[1],sample[2]]),
+                    4 => i16::from_le_bytes([sample[2],sample[3]]),
+                    _ => unreachable!("validated sample width"),
+                }
+            };
+            dest.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    #[test]
+    fn float_pcm16_saturates_and_preserves_silent_frames() {
+        let mut converter = Pcm16Converter::new(&AudioFormat {
+            channels: 1,sample_rate:48_000,bits_per_sample:32,block_align:4,format_tag:3,wave_format:Vec::new()
+        }).unwrap();
+        let mut packet = AudioPacket {
+            frames:5,data:[-2.0f32,-0.5,0.0,2.0,f32::NAN].iter().flat_map(|x|x.to_le_bytes()).collect(),
+            silent:false,discontinuity:false,qpc_100ns:Some(1),device_position:0,
+        };
+        let mut out=Vec::new();
+        converter.convert(&packet,&mut out).unwrap();
+        assert_eq!(out,[-32768i16,-16384,0,32767,0].iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>());
+        packet.data.pop();
+        assert!(converter.convert(&packet,&mut out).is_err());
+        packet.silent=true;
+        packet.data.clear();
+        converter.convert(&packet,&mut out).unwrap();
+        assert_eq!(out,vec![0;10]);
+        converter.float=false;
+        converter.bytes_per_sample=3;
+        packet.silent=false;
+        packet.frames=2;
+        packet.data=vec![0,0,128,255,255,127];
+        converter.convert(&packet,&mut out).unwrap();
+        assert_eq!(out,vec![0,128,255,127]);
+    }
+}
