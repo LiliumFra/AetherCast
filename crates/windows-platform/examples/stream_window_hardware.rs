@@ -26,7 +26,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let seconds:u32=args[3].parse()?;
     let port:u16=args.get(4).map(|s|s.parse()).transpose()?.unwrap_or(1935);
     if !(1..=60).contains(&seconds)||port==0{return Err("invalid duration or port".into())}
-    let mut capture=WindowCapture::open(selected,device.luid)?;
+    let mut capture=WindowCapture::open_video(selected,device.luid)?;
     let until=Instant::now()+Duration::from_secs(5);
     loop{
         if capture.next_frame()?.is_some(){break}
