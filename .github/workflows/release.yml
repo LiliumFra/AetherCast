@@ -1,8 +1,7 @@
 name: Release
 
-# Cada commit «chore(release): vX.Y.Z» que llega a main (lo crea scripts/release.sh)
-# publica esa versión: compila la app, crea la etiqueta vX.Y.Z y la release con el
-# zip, su SHA-256 y las notas de los commits desde la versión anterior.
+# Retained upstream release reference. Manual trigger only; publishing from
+# AetherCast is prohibited until independent branding and packaging exist.
 on:
   workflow_dispatch:
 
