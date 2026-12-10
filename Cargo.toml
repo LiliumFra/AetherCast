@@ -40,7 +40,7 @@ webpki-roots = "1.0.12"
 sys-locale = "0.3.2"
 
 [workspace]
-members = ["crates/platform", "crates/portable-core"]
+members = ["crates/platform", "crates/portable-core", "crates/windows-platform"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
