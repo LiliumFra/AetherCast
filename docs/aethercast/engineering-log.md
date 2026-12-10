@@ -74,3 +74,7 @@ runner; exercise the portal on a real Wayland desktop with explicit consent.
 ### Linux: report ScreenCast version and cursor capabilities
 
 The read-only probe now requires a valid interface version and reads cursor modes only on version 2 or newer. It reports the available flags and checks the monitor plus hidden cursor combination against the selection validator. A missing property is not treated as an empty advertised mask. The diagnostic does not request permission, start the portal, connect to PipeWire or initiate capture. See the [ScreenCast property definitions](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#properties).
+
+### Linux: isolate ScreenCast request sequencing
+
+The portable Rust gate models the asynchronous [portal request response](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html) and [ScreenCast session lifecycle](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html). It ignores unrelated responses, rejects invalid sequence or payloads, and only releases the next stage after a successful Start response with a nonempty stream list. Cancel and session closure revoke permission to continue. This is protocol logic with offline tests; the future D-Bus adapter must authenticate the portal sender, bind the returned request handle, validate each stream and subscribe to closure. No dialog, session, PipeWire or desktop capture is opened by these tests.
