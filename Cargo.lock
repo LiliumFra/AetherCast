@@ -110,28 +110,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "midulive-portable-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "rustls",
- "serde",
- "sys-locale",
- "webpki-roots",
-]
-
-[[package]]
-name = "midulive-windows-platform"
-version = "0.1.0"
-dependencies = [
- "midulive-portable-core",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4021,6 +3999,28 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
+]
+
+[[package]]
+name = "midulive-portable-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "rustls",
+ "serde",
+ "sys-locale",
+ "webpki-roots",
+]
+
+[[package]]
+name = "midulive-windows-platform"
+version = "0.1.0"
+dependencies = [
+ "midulive-portable-core",
+ "windows 0.62.2",
 ]
 
 [[package]]
