@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use aethercast_windows_platform::audio::{AudioCapture, endpoints};
+    use midulive_windows_platform::audio::{AudioCapture, endpoints};
     let devices = endpoints()?;
     for (i, device) in devices.iter().enumerate() {
         println!("{i}: {:?} endpoint", device.kind);
