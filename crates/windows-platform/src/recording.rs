@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn native_h264_mp4_round_trip_decodes_all_frames() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("aethercast-test-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("midulive-test-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn native_mp4_contains_h264_and_aac_streams() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("aethercast-av-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("midulive-av-{}-{stamp}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
