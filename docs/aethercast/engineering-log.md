@@ -90,3 +90,5 @@ The local sequencing gate explicitly invalidates pending requests and granted se
 ### Portable RTMP: keep startup alive on optional legacy command failures
 
 Adapted the behavior of [Midulive RTMP compatibility change](https://github.com/midudev/midulive/commit/5530fcf) to AetherCast's existing reply/status flow. Only the generic NetConnection.Call.Failed error on the two optional legacy transaction IDs is allowed; explicit rejections and mandatory command errors remain fatal. Local TCP loopback verifies the unbroken createStream reply, not a platform broadcast or native Windows/macOS capture.
+
+The client now rejects missing, fractional and out-of-range createStream IDs instead of accidentally publishing to a fallback stream. A TCP loopback peer exercises handshake, connect, rejected optional requests, createStream and success status on the negotiated stream. This does not validate RTMPS certificates or external providers.
