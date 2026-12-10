@@ -341,3 +341,26 @@ The recording worker restarts the QPC mixer timeline after writer initialization
 Tests: expanded existing recording validation test (FPS, bitrate, duplicate endpoints, gain and audio frame count); preserved pre-cancellation test; added mixer horizon regression test. All are pending execution. Manual acceptance must verify a video-only recording, separate microphone and loopback, both mixed, 0% gain, every preset, early Stop, unavailable device and a successful decode of each resulting file. Validate actual A/V drift and latency with hardware. The output folder remains the current working directory; no GUI preview, file chooser, editor, network stream or persistent preferences yet.
 
 Reference: [PKEY_Device_FriendlyName](https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-device-friendlyname), [WASAPI timestamp contract](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer). No Actions dispatched; no new compilation or runtime checks.
+
+## Phase 16: upstream and community commit review (2026-12-10)
+
+The original repository advanced from 36a3769 to [83b84b8 (v0.2.0)](https://github.com/midudev/midulive/commit/83b84b84b194dbd9a3a1e786b4e5a3417411cf80). Four new upstream commits were identified. The Windows port branches of the two community contributors were inspected separately from their default branches.
+
+| Source | Decision |
+| --- | --- |
+| [midudev/midulive@59685e3](https://github.com/midudev/midulive/commit/59685e312c082681fc9ef36c22fc72f4dce99f06) | Import the eight changed Rust files exactly after verifying their pre-change blob SHAs against the fork; adapt the guide without overwriting fork branding. This is macOS-only notification privacy, including its configuration and regression test. |
+| [midudev/midulive@59f1fd8](https://github.com/midudev/midulive/commit/59f1fd81fcd47ef49670cc14f51937d4f0205639) | Do not import maintainer-specific signing, notarization or publishing; preserve manual CI and independent branding. |
+| [midudev/midulive@7478974](https://github.com/midudev/midulive/commit/7478974bc0cb720cd2d67c7859923903a2a67852) | Do not import Cloudflare Worker deployment to midu.live. |
+| [midudev/midulive@83b84b8](https://github.com/midudev/midulive/commit/83b84b84b194dbd9a3a1e786b4e5a3417411cf80) | Do not adopt upstream release tag or claim version 0.2.0 parity. |
+| [jonathanmanchego/midulive@c2d4ad9](https://github.com/jonathanmanchego/midulive/commit/c2d4ad9bbf133b62d1d7cf4514d1055cde09fbef) | Adapt Ctrl conventions to the GPUI preview: Ctrl+Shift+R stops an active recording only. No keyboard shortcut can start an unexpected recording. Inspect the port's WGC pending-frame approach and adapt our pull model to consume up to four available frames, retaining the newest; no unbounded polling. |
+| [rodrigobustamante/midulive@ca7e277](https://github.com/rodrigobustamante/midulive/commit/ca7e277a18857a0b1ebc37047ea01c68af055deb) | Adapt the GPU telemetry test so a missing counter is accepted only on GitHub Actions and never with AETHERCAST_REQUIRE_GPU_TELEMETRY set. Keep our no-counter diagnostic assertion. Do not disable local path tests merely to get a green CI. |
+
+The Windows preview now warns that monitor capture can expose notifications, and recommends Windows Do not disturb before recording. It does not attempt to exclude or manipulate third-party windows; no equivalent to the macOS exclusion guarantee is claimed. See [SetWindowDisplayAffinity limitations](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity). The shortcut follows [GPUI keyboard conventions](https://gpui-kit.com/docs/keybinding/) and the community implementation using the same GPUI version. Physical window/frame timing and shortcut focus remain unverified.
+
+Adapted the community [package.ps1](https://github.com/jonathanmanchego/midulive/blob/c2d4ad9bbf133b62d1d7cf4514d1055cde09fbef/scripts/package.ps1) into an independent local preview packager, with no upstream trademarks as product branding, no OAuth credentials, no signing identity, no installer, no network publication and no removal of earlier packages. It builds the explicit optional studio example with the MSVC x64 target, copies the existing notices and source revision, and creates a ZIP plus SHA-256 in a unique dist directory. Third-party notices still need regeneration and verification; this is for local evaluation only, not a distributable release.
+
+```powershell
+powershell -NoProfile -File scripts/package-windows-preview.ps1
+```
+
+All new changes are uncompiled and untested. The PowerShell script has not been executed. No Actions, tags, releases or original-repository writes were initiated. The branch remains isolated from main and upstream/windows-backend. Source review is not an assertion that the external port's reported tests reproduce here.
