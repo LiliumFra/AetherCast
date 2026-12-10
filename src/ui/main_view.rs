@@ -2180,6 +2180,23 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
 }
 
 
+/// Conversión YUV→RGB en punto fijo para previews CPU. Los coeficientes están
+/// escalados por 256; en vídeo-range incluyen 255/219 en luma y 255/224 en croma.
+#[cfg(target_os = "linux")]
+fn yuv_rgb_preview(y: u8, u: u8, v: u8, video_range: bool, bt709: bool) -> [u8; 3] {
+    let (yc, rv, gu, gv, bu, offset) = match (video_range, bt709) {
+        (true, true) => (298, 459, 55, 136, 541, 16),
+        (true, false) => (298, 409, 100, 208, 516, 16),
+        (false, true) => (256, 403, 48, 120, 475, 0),
+        (false, false) => (256, 359, 88, 183, 454, 0),
+    };
+    let yy = (i32::from(y) - offset).max(0) * yc;
+    let uu = i32::from(u) - 128;
+    let vv = i32::from(v) - 128;
+    let clip = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+    [clip(yy + rv * vv), clip(yy - gu * uu - gv * vv), clip(yy + bu * uu)]
+}
+
 /// Convierte el preview NV12/BGRA del backend CPU Linux al `RenderImage` BGRA
 /// que espera el atlas de GPUI. Es una copia de preview; el camino Vulkan debe
 /// reemplazarla por una textura compartida como hace `paint_surface` en macOS.
@@ -2207,21 +2224,17 @@ fn linux_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<std::sy
             let ys = y_plane.row(y, width);
             let uvs = uv_plane.row(y / 2, width.div_ceil(2) * 2);
             for x in 0..width {
-                let yy = ys[x] as f32;
-                let cb = uvs[x / 2 * 2] as f32 - 128.0;
-                let cr = uvs[x / 2 * 2 + 1] as f32 - 128.0;
-                let yv = if video_range { (yy - 16.0) * 255.0 / 219.0 } else { yy };
-                let uv_scale = if video_range { 255.0 / 224.0 } else { 1.0 };
-                let (cb, cr) = (cb * uv_scale, cr * uv_scale);
-                let (r, g, b) = if bt709 {
-                    (yv + 1.5748 * cr, yv - 0.1873 * cb - 0.4681 * cr, yv + 1.8556 * cb)
-                } else {
-                    (yv + 1.4020 * cr, yv - 0.3441 * cb - 0.7141 * cr, yv + 1.7720 * cb)
-                };
+                let [r, g, b] = yuv_rgb_preview(
+                    ys[x],
+                    uvs[x / 2 * 2],
+                    uvs[x / 2 * 2 + 1],
+                    video_range,
+                    bt709,
+                );
                 let offset = (y * width + x) * 4;
-                rgba[offset] = b.round().clamp(0.0, 255.0) as u8;
-                rgba[offset + 1] = g.round().clamp(0.0, 255.0) as u8;
-                rgba[offset + 2] = r.round().clamp(0.0, 255.0) as u8;
+                rgba[offset] = b;
+                rgba[offset + 1] = g;
+                rgba[offset + 2] = r;
                 rgba[offset + 3] = 255;
             }
         }
@@ -4310,5 +4323,22 @@ impl Devices {
         } else {
             Self { shareable: devices::list_shareable(), cameras: Vec::new() }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_preview_color_tests {
+    use super::yuv_rgb_preview;
+
+    #[test]
+    fn fixed_point_yuv_preview_matches_primary_colors() {
+        let neutral = yuv_rgb_preview(128, 128, 128, false, false);
+        assert!(neutral.iter().all(|v| (127..=129).contains(v)), "{neutral:?}");
+
+        let red601 = yuv_rgb_preview(81, 90, 240, true, false);
+        assert!(red601[0] > 200 && red601[1] < 70 && red601[2] < 70, "{red601:?}");
+
+        let red709 = yuv_rgb_preview(63, 102, 240, true, true);
+        assert!(red709[0] > 200 && red709[1] < 70 && red709[2] < 70, "{red709:?}");
     }
 }
