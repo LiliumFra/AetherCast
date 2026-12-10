@@ -34,3 +34,6 @@ pub mod audio_resample;
 pub mod scene_compose;
 #[path = "../../../src/packet_interleave.rs"]
 pub mod packet_interleave;
+
+#[path = "../../../src/playback_clock.rs"]
+pub mod playback_clock;
