@@ -12,6 +12,7 @@ mod engine;
 mod logging;
 mod obs_import;
 mod selftest;
+mod timing;
 mod twitch;
 mod youtube;
 mod ui;
