@@ -1048,7 +1048,12 @@ impl Engine {
         #[cfg(target_os = "macos")]
         let kind = out.record_codec.encoder_kind();
         #[cfg(target_os = "linux")]
-        let kind = if out.record_codec == crate::config::RecordCodec::Hevc && !nvenc_hevc_available() {
+        let kind = if out.encoder == EncoderKind::H264Software {
+            // `--selftest --software` y la selección explícita de software deben
+            // ser válidas también en máquinas sin GPU: la grabación no puede
+            // quedarse en un codec hardware que no existe.
+            EncoderKind::H264Software
+        } else if out.record_codec == crate::config::RecordCodec::Hevc && !nvenc_hevc_available() {
             log::warn!("HEVC/NVENC no está disponible en Linux; la grabación usa H.264");
             EncoderKind::H264Hardware
         } else {

@@ -81,7 +81,7 @@ jobs:
           MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
           MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
           MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
-        run: cargo run -- --selftest --secs 2
+        run: cargo run -- --selftest --secs 2 --software
 
       - name: Build and package
         env:
