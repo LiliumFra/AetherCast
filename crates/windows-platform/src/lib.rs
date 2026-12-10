@@ -8,6 +8,9 @@ pub mod audio;
 pub mod clock;
 pub mod graphics;
 pub mod recording;
+pub mod encoder;
+#[path = "../../../src/avc.rs"]
+pub mod avc;
 #[path = "../../../src/pixel_conversion.rs"]
 mod pixel_conversion;
 pub use graphics::{BgraTexture, GraphicsDevice};
