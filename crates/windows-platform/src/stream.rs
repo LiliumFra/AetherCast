@@ -1,12 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Audio/video RTMP publishing using the original transport and a bounded queue.
 use aethercast_portable_core::{flv,packet_interleave::Interleaver,rtmp::RtmpClient};
-use crate::{aac::{AacEncoder,AacFrame},encoder::{EncodedFrame,H264Encoder},recording::{AudioSettings,VideoSettings}};
+use crate::{aac::{AacEncoder,AacFrame},encoder::{EncodedFrame,H264Encoder},recording::{AudioSettings,VideoSettings},hardware_encoder::{HardwareEncoder,HardwarePacket},gpu_video::Nv12Surface,avc::AvcPacketizer};
+use windows::core::GUID;
 type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
+
+enum VideoEncoder {
+    Software(H264Encoder),
+    Hardware{encoder:HardwareEncoder,packetizer:AvcPacketizer},
+}
+fn packetize_hardware(packetizer:&mut AvcPacketizer,packets:Vec<HardwarePacket>)->Result<Vec<EncodedFrame>>{
+    let mut frames=Vec::new();
+    for packet in packets{
+        if packet.time_100ns<0{return Err("negative hardware timestamp".into())}
+        if let Some(access_unit)=packetizer.packetize(&packet.annex_b).map_err(|e|format!("hardware AVC output: {e:?}"))?{
+            frames.push(EncodedFrame{time_100ns:packet.time_100ns,access_unit});
+        }
+    }
+    Ok(frames)
+}
+impl VideoEncoder{
+    fn encode(&mut self,data:&[u8])->Result<Vec<EncodedFrame>>{
+        match self{
+            Self::Software(e)=>Ok(e.encode(data)?),
+            Self::Hardware{encoder,packetizer}=>packetize_hardware(packetizer,encoder.encode(data)?),
+        }
+    }
+    fn encode_surface(&mut self,surface:&Nv12Surface)->Result<Vec<EncodedFrame>>{
+        match self{
+            Self::Software(_)=>Err("GPU surface requires explicit hardware encoder".into()),
+            Self::Hardware{encoder,packetizer}=>packetize_hardware(packetizer,encoder.encode_surface(surface)?),
+        }
+    }
+    fn finish(self)->Result<Vec<EncodedFrame>>{
+        match self{
+            Self::Software(e)=>Ok(e.finish()?),
+            Self::Hardware{encoder,mut packetizer}=>packetize_hardware(&mut packetizer,encoder.finish()?),
+        }
+    }
+}
 
 pub struct VideoPublisher {
     client:RtmpClient,
-    encoder:H264Encoder,
+    encoder:VideoEncoder,
     audio:Option<AacEncoder>,
     audio_rate:u32,
     queue:Interleaver,
@@ -19,7 +55,23 @@ impl VideoPublisher{
         Self::connect_with_audio(server,key,settings,None)
     }
     pub fn connect_with_audio(server:&str,key:&str,settings:VideoSettings,audio:Option<AudioSettings>)->Result<Self>{
-        let encoder=H264Encoder::new(settings)?;
+        let encoder=VideoEncoder::Software(H264Encoder::new(settings)?);
+        Self::connect_inner(server,key,encoder,audio)
+    }
+    /// Explicit hardware choice; no implicit software fallback. First frame is
+    /// used to validate device/format only and must be submitted separately.
+    pub fn connect_hardware(server:&str,key:&str,settings:VideoSettings,clsid:GUID,first_surface:Option<&Nv12Surface>,audio:Option<AudioSettings>)->Result<Self>{
+        let encoder=match first_surface{
+            Some(surface)=>HardwareEncoder::open_for_surface(clsid,settings,surface)?,
+            None=>HardwareEncoder::open(clsid,settings)?,
+        };
+        let mut packetizer=AvcPacketizer::default();
+        if let Some(header)=encoder.sequence_header()?{
+            packetizer.ingest_header(&header).map_err(|e|format!("hardware AVC configuration: {e:?}"))?;
+        }
+        Self::connect_inner(server,key,VideoEncoder::Hardware{encoder,packetizer},audio)
+    }
+    fn connect_inner(server:&str,key:&str,encoder:VideoEncoder,audio:Option<AudioSettings>)->Result<Self>{
         let audio_rate=audio.map_or(48_000,|s|s.sample_rate);
         let audio=audio.map(AacEncoder::new).transpose()?;
         let queue=Interleaver::new(audio.is_some());
@@ -30,6 +82,16 @@ impl VideoPublisher{
         if self.failed{return Err("publishing session failed".into())}
         let result=(||{
             let frames=self.encoder.encode(data)?;
+            enqueue_video(&mut self.queue,&mut self.seen_video,frames)?;
+            flush(&mut self.client,&mut self.queue,false)
+        })();
+        if result.is_err(){self.failed=true;}
+        result
+    }
+    pub fn publish_surface(&mut self,surface:&Nv12Surface)->Result<()>{
+        if self.failed{return Err("publishing session failed".into())}
+        let result=(||{
+            let frames=self.encoder.encode_surface(surface)?;
             enqueue_video(&mut self.queue,&mut self.seen_video,frames)?;
             flush(&mut self.client,&mut self.queue,false)
         })();
