@@ -65,3 +65,13 @@ Keep changes small and tested. Preserve working macOS behavior, avoid duplicate 
 Based on Midulive by midudev (https://github.com/midudev/midulive).
 
 AetherCast is distributed under [GPL-3.0-only](LICENSE), subject to the preserved [additional notices](NOTICE.md) and [trademark policy](TRADEMARKS.md). Third-party notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The project is independent and is not endorsed by midudev. Upstream names and icons are retained only where necessary for development history and must not be used to brand modified releases.
+
+### Experimental Windows UI integration
+
+On this integration branch, an independent GPUI capability inspector and native text/image overlays are available in source. They have not been compiled or validated yet. To build and launch the read-only inspector on Windows:
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --features studio-ui --example studio_ui
+```
+
+See [Windows port guide](docs/WINDOWS_PORT.md#phase-13-windows-ui-integration-branch-experimental). No complete Windows studio release is available.
