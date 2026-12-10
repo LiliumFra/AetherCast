@@ -4335,6 +4335,7 @@ dependencies = [
  "soundkit-aac",
  "tokio",
  "v4l",
+ "x11rb",
 ]
 
 [[package]]

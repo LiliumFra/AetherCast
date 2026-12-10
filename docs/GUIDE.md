@@ -6,7 +6,7 @@
 2. Add sources with **+** in the Sources panel. Drag them in the preview to move and resize (they snap to edges and center; hold `Shift` to resize freely).
 3. Hold **Start Streaming** until it fills up (or press `⇧⌘S`). Stopping works the same way.
 
-macOS asks for camera, microphone and screen recording permission the first time each one is used. On Linux, screen/window capture is authorized through the xdg-desktop-portal dialog and requires PipeWire.
+macOS asks for camera, microphone and screen recording permission the first time each one is used. On Linux Wayland, screen/window capture is authorized through the xdg-desktop-portal dialog and requires PipeWire; on Linux X11 it uses the X server's direct capture access instead.
 
 ## Shortcuts
 

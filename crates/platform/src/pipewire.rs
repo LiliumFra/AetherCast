@@ -109,43 +109,13 @@ unsafe extern "C" fn param_changed(data: *mut c_void, id: u32, param: *const spa
     }
     let data = &mut *(data as *mut CaptureData);
     let mut info: spa_video_info_raw = std::mem::zeroed();
-    if spa_format_video_raw_parse(param, &mut info) == 0 {
+    if spa_format_video_raw_parse(param, &mut info) >= 0 {
         data.format = info;
         data.pool = None;
         log::info!("PipeWire: formato {} {}x{}", info.format, info.size.width, info.size.height);
-        request_cpu_buffers(data.stream, info.size.width, info.size.height);
-    }
-}
-
-/// Pide bloques en memoria compartida mapeable. La captura inicial es una copia
-/// CPU; sin esta negociación el compositor puede ofrecer sólo DMA-BUF no leíble.
-unsafe fn request_cpu_buffers(stream: *mut pw_stream, width: u32, height: u32) {
-    let mut backing = [0u8; 512];
-    let mut builder: spa_pod_builder = std::mem::zeroed();
-    spa_pod_builder_init(&mut builder, backing.as_mut_ptr().cast(), backing.len() as u32);
-    let mut frame: spa_pod_frame = std::mem::zeroed();
-    spa_pod_builder_push_object(&mut builder, &mut frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_buffers, 0);
-    spa_pod_builder_int(&mut builder, 8);
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_blocks, 0);
-    spa_pod_builder_int(&mut builder, 1);
-    let stride = width.saturating_mul(4).min(i32::MAX as u32) as i32;
-    let size = (stride as u64).saturating_mul(u64::from(height)).min(i32::MAX as u64) as i32;
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_size, 0);
-    spa_pod_builder_int(&mut builder, size);
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_stride, 0);
-    spa_pod_builder_int(&mut builder, stride);
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_align, 0);
-    spa_pod_builder_int(&mut builder, 64);
-    spa_pod_builder_prop(&mut builder, SPA_PARAM_BUFFERS_dataType, 0);
-    spa_pod_builder_int(&mut builder, ((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)) as i32);
-    let pod = spa_pod_builder_pop(&mut builder, &mut frame) as *const spa_pod;
-    if !pod.is_null() {
-        let mut params = [pod];
-        let rc = pw_stream_update_params(stream, params.as_mut_ptr(), params.len() as u32);
-        if rc < 0 {
-            log::warn!("PipeWire: no se pudo negociar MemFd/SHM ({rc})");
-        }
+        // El productor (xdpw/portal) ya negocia buffers MemFd tras fijar el
+        // formato. No imponemos aquí un ParamBuffers fijo: un dataType sin
+        // Choice/Flags invalida esa negociación en PipeWire 0.3.
     }
 }
 
@@ -194,6 +164,119 @@ fn make_properties() -> *mut pw_properties {
             std::ptr::null::<std::ffi::c_char>(),
         )
     }
+}
+
+
+// Serializador POD mínimo para anunciar formatos con Choice/Range. No usamos
+// `spa_format_video_raw_build` porque las cabeceras de PipeWire 0.3 pasan varias
+// fracciones por valor a varargs que las leen como punteros (segfault).
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_ne_bytes());
+}
+
+fn pad_pod(out: &mut Vec<u8>) {
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+}
+
+fn pod_header(out: &mut Vec<u8>, size: u32, type_: u32) {
+    push_u32(out, size);
+    push_u32(out, type_);
+}
+
+fn id_value(value: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    pod_header(&mut out, 4, SPA_TYPE_Id);
+    push_u32(&mut out, value);
+    push_u32(&mut out, 0);
+    out
+}
+
+fn choice_header(out: &mut Vec<u8>, choice: u32, child_size: u32, child_type: u32, values: usize) {
+    let size = 16 + child_size as usize * values;
+    pod_header(out, size as u32, SPA_TYPE_Choice);
+    push_u32(out, choice);
+    push_u32(out, 0);
+    pod_header(out, child_size, child_type);
+}
+
+fn property_choice_ids(out: &mut Vec<u8>, key: u32, values: &[u32]) {
+    push_u32(out, key);
+    push_u32(out, 0);
+    choice_header(out, SPA_CHOICE_Enum, 4, SPA_TYPE_Id, values.len());
+    for value in values {
+        push_u32(out, *value);
+    }
+    pad_pod(out);
+}
+
+fn property_choice_rectangles(out: &mut Vec<u8>, key: u32, default: (u32, u32), min: (u32, u32), max: (u32, u32)) {
+    push_u32(out, key);
+    push_u32(out, 0);
+    choice_header(out, SPA_CHOICE_Range, 8, SPA_TYPE_Rectangle, 3);
+    for (width, height) in [default, min, max] {
+        push_u32(out, width);
+        push_u32(out, height);
+    }
+    pad_pod(out);
+}
+
+fn property_choice_fractions(out: &mut Vec<u8>, key: u32, default: (u32, u32), min: (u32, u32), max: (u32, u32)) {
+    push_u32(out, key);
+    push_u32(out, 0);
+    choice_header(out, SPA_CHOICE_Range, 8, SPA_TYPE_Fraction, 3);
+    for (num, denom) in [default, min, max] {
+        push_u32(out, num);
+        push_u32(out, denom);
+    }
+    pad_pod(out);
+}
+
+fn property_id(out: &mut Vec<u8>, key: u32, value: u32) {
+    push_u32(out, key);
+    push_u32(out, 0);
+    out.extend_from_slice(&id_value(value));
+}
+
+/// SPA_PARAM_EnumFormat con formato, tamaño y fps negociables. El primer valor
+/// es el preferido; PipeWire/el productor fijan uno dentro de los rangos.
+fn video_enum_format_pod() -> Vec<u8> {
+    let mut body = Vec::with_capacity(256);
+    push_u32(&mut body, SPA_TYPE_OBJECT_Format);
+    push_u32(&mut body, SPA_PARAM_EnumFormat);
+    property_id(&mut body, SPA_FORMAT_mediaType, SPA_MEDIA_TYPE_video);
+    property_id(&mut body, SPA_FORMAT_mediaSubtype, SPA_MEDIA_SUBTYPE_raw);
+    property_choice_ids(
+        &mut body,
+        SPA_FORMAT_VIDEO_format,
+        &[
+            // En Choice/Enum el primer valor es el default y las alternativas
+            // empiezan en el segundo; repetirlo es necesario para intersectar
+            // correctamente con productores que fijan ese mismo formato.
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_RGBx,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_RGBA,
+            SPA_VIDEO_FORMAT_RGB,
+            SPA_VIDEO_FORMAT_NV12,
+            SPA_VIDEO_FORMAT_I420,
+            SPA_VIDEO_FORMAT_YUY2,
+        ],
+    );
+    property_choice_rectangles(&mut body, SPA_FORMAT_VIDEO_size, (1280, 720), (1, 1), (4096, 4096));
+    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_framerate, (30, 1), (0, 1), (1000, 1));
+    // xdg-desktop-portal-wlr exige maxFramerate durante la intersección de
+    // formatos. En salidas anidadas puede anunciar 0/1 (refresh desconocido),
+    // así que el rango empieza explícitamente en cero.
+    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_maxFramerate, (30, 1), (0, 1), (1000, 1));
+
+    let mut out = Vec::with_capacity(body.len() + 8);
+    pod_header(&mut out, body.len() as u32, SPA_TYPE_Object);
+    out.extend_from_slice(&body);
+    pad_pod(&mut out);
+    out
 }
 
 fn run_capture(stop: Arc<AtomicBool>, cursor: bool, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<(), String> {
@@ -257,23 +340,8 @@ unsafe fn run_pipewire_loop(
     events.process = Some(process);
     pw_stream_add_listener(stream, &mut hook, &events, data_ptr);
 
-    let mut backing = [0u8; 1024];
-    let mut builder: spa_pod_builder = std::mem::zeroed();
-    spa_pod_builder_init(&mut builder, backing.as_mut_ptr().cast(), backing.len() as u32);
-    let mut info: spa_video_info_raw = std::mem::zeroed();
-    // BGRx es el formato nativo más común de compositores Wayland/X11. Sin
-    // PW_STREAM_FLAG_NO_CONVERT PipeWire puede convertir si el origen usa otro.
-    info.format = SPA_VIDEO_FORMAT_BGRx;
-    info.framerate = spa_fraction { num: 0, denom: 1 };
-    info.max_framerate = spa_fraction { num: 240, denom: 1 };
-    let pod = spa_format_video_raw_build(&mut builder, SPA_PARAM_EnumFormat, &mut info);
-    if pod.is_null() {
-        pw_stream_destroy(stream);
-        pw_core_disconnect(core);
-        pw_context_destroy(context);
-        return Err("no se pudo serializar EnumFormat".into());
-    }
-    let mut params = [pod as *const spa_pod];
+    let enum_format = video_enum_format_pod();
+    let mut params = [enum_format.as_ptr() as *const spa_pod];
     let rc = pw_stream_connect(
         stream,
         SPA_DIRECTION_INPUT,
@@ -530,4 +598,20 @@ fn convert_packed_rgba(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool:
         }
     }
     Some(out.into_shared())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_format_pod_is_aligned_and_has_object_header() {
+        let pod = video_enum_format_pod();
+        assert_eq!(pod.len() % 8, 0);
+        assert_eq!(u32::from_ne_bytes(pod[0..4].try_into().unwrap()) as usize + 8, pod.len());
+        assert_eq!(u32::from_ne_bytes(pod[4..8].try_into().unwrap()), SPA_TYPE_Object);
+        assert_eq!(u32::from_ne_bytes(pod[8..12].try_into().unwrap()), SPA_TYPE_OBJECT_Format);
+        assert_eq!(u32::from_ne_bytes(pod[12..16].try_into().unwrap()), SPA_PARAM_EnumFormat);
+    }
 }

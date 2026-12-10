@@ -1,6 +1,6 @@
 #!/bin/sh
 # Construye un .deb Linux en dist/. Es empaquetado binario simple; no instala
-# PipeWire/portal ni resuelve permisos de captura (el portal los pide al usuario).
+# PipeWire/portal. En Wayland el portal pide el permiso de captura al usuario.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -46,7 +46,7 @@ Depends: libasound2, libpipewire-0.3-0, libpulse0, libstdc++6, libvulkan1, libwa
 Recommends: xdg-desktop-portal, pipewire, wireplumber
 Description: Live streaming studio
  Midulive composes scenes, streams to RTMP destinations and records locally.
- Linux screen/window capture uses xdg-desktop-portal and PipeWire.
+ Linux Wayland capture uses xdg-desktop-portal/PipeWire; X11 uses direct capture.
 EOF
 
 dpkg-deb --build "$ROOT" "$DEB"

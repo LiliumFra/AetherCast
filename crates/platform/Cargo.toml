@@ -45,3 +45,4 @@ ashpd = { version = "0.14.3", default-features = false, features = ["screencast"
 soundkit-aac = "0.14.0"
 openh264 = "0.9.10"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time", "net"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr"] }

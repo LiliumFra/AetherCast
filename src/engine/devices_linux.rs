@@ -51,18 +51,67 @@ pub fn request_screen_permission() -> bool {
     true
 }
 
-/// Todavía sin backend PipeWire/portal: devolver vacío es preferible a inventar
-/// una captura que no se puede abrir.
+/// Enumera lo que X11 permite leer directamente. En Wayland la enumeración
+/// privilegiada no existe sin consentimiento: el portal la solicita al iniciar.
 pub fn list_shareable() -> ShareableContent {
-    ShareableContent::default()
+    if wayland_session() {
+        // Wayland no permite enumerar pantallas/ventanas sin consentimiento: el
+        // portal muestra su selector al arrancar la captura.
+        return ShareableContent::default();
+    }
+    let mut content = ShareableContent::default();
+    if let Ok(displays) = platform::x11::displays() {
+        content.displays = displays
+            .into_iter()
+            .map(|display| DisplayInfo {
+                id: display.id,
+                uuid: display.name.clone(),
+                width: display.width,
+                height: display.height,
+            })
+            .collect();
+    }
+    if let Ok(windows) = platform::x11::windows() {
+        content.windows = windows
+            .into_iter()
+            .map(|window| WindowInfo {
+                id: window.id,
+                title: window.title,
+                app: window.app,
+                width: window.width,
+                height: window.height,
+            })
+            .collect();
+    }
+    content
 }
 
 pub fn display_names() -> HashMap<u32, String> {
-    HashMap::new()
+    if wayland_session() {
+        return HashMap::new();
+    }
+    platform::x11::displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|display| (display.id, display.name))
+        .collect()
 }
 
 pub fn main_display_id() -> u32 {
-    0
+    if wayland_session() {
+        return 0;
+    }
+    platform::x11::displays()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|display| display.primary)
+        .or_else(|| platform::x11::displays().unwrap_or_default().into_iter().next())
+        .map(|display| display.id)
+        .unwrap_or(0)
+}
+
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.eq_ignore_ascii_case("wayland"))
 }
 
 fn video_device_name(path: &std::path::Path) -> String {
@@ -126,10 +175,15 @@ pub enum ScreenTarget {
 
 /// Ciclo de vida de una captura de pantalla/ventana o audio del sistema.
 /// Los backends viven en `platform` y se detienen al soltar esta estructura.
+enum VideoCapture {
+    Portal(platform::pipewire::PortalCapture),
+    X11(platform::x11::X11Capture),
+}
+
 pub struct ScreenCapture {
     target: ScreenTarget,
     _system_audio: Option<platform::mic::MicCapture>,
-    _video: Option<platform::pipewire::PortalCapture>,
+    _video: Option<VideoCapture>,
 }
 
 impl ScreenCapture {
@@ -166,15 +220,33 @@ impl ScreenCapture {
         let video = if matches!(target, ScreenTarget::SystemAudio) {
             None
         } else {
-            slot.map(|slot| {
+            slot.and_then(|slot| {
                 let cursor = matches!(target, ScreenTarget::Display { cursor: true, .. });
                 let active = active.clone();
-                let publish_slot = slot.clone();
-                platform::pipewire::PortalCapture::start(cursor, move |frame| {
+                let publish = move |frame| {
                     if active.as_ref().is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire)) {
-                        publish_slot.publish(frame);
+                        slot.publish(frame);
                     }
-                })
+                };
+                if wayland_session() {
+                    Some(VideoCapture::Portal(platform::pipewire::PortalCapture::start(cursor, publish)))
+                } else {
+                    let x11_target = match &target {
+                        ScreenTarget::Display { display, .. } => {
+                            let displays = platform::x11::displays().unwrap_or_default();
+                            let id = display.resolve(displays.iter().map(|display| display.id), |id| {
+                                displays.iter().find(|display| display.id == id).map(|display| display.name.clone()).unwrap_or_default()
+                            })?;
+                            platform::x11::X11Target::Display(id)
+                        }
+                        ScreenTarget::Window(id) => platform::x11::X11Target::Window(*id),
+                        ScreenTarget::SystemAudio => return None,
+                    };
+                    platform::x11::X11Capture::start(x11_target, cursor, _video.fps, publish)
+                        .map_err(|error| log::warn!("No se pudo iniciar la captura X11: {error}"))
+                        .ok()
+                        .map(VideoCapture::X11)
+                }
             })
         };
         Self { target, _system_audio: system_audio, _video: video }
