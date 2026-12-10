@@ -77,6 +77,9 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
             en.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32==0||
             en.CheckVideoProcessorFormat(format)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32==0||
             (layers.iter().any(|l|l.opacity<1.0)&&caps.FeatureCaps&D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM.0 as u32==0){return Err(Error::from_hresult(E_NOTIMPL))}
+        let output_space=if format==DXGI_FORMAT_NV12{DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709}else{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
+        let conversion:ID3D11VideoProcessorEnumerator1=en.cast()?;
+        if !conversion.CheckVideoProcessorFormatConversion(DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,format,output_space)?.as_bool(){return Err(Error::from_hresult(E_NOTIMPL))}
         let processor=vd.CreateVideoProcessor(&en,0)?;
         let desc=D3D11_TEXTURE2D_DESC{Width:width,Height:height,MipLevels:1,ArraySize:1,Format:format,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},Usage:D3D11_USAGE_DEFAULT,BindFlags:D3D11_BIND_RENDER_TARGET.0 as u32,CPUAccessFlags:0,MiscFlags:0};
         let mut output=None;device.CreateTexture2D(&desc,None,Some(&mut output))?;
@@ -84,7 +87,7 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
         let mut ov=D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC::default();ov.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
         let mut view=None;vd.CreateVideoProcessorOutputView(&output,&en,&ov,Some(&mut view))?;
         let view=view.ok_or_else(||Error::from_hresult(E_POINTER))?;
-        vc.VideoProcessorSetOutputColorSpace1(&processor,if format==DXGI_FORMAT_NV12{DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709}else{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709});
+        vc.VideoProcessorSetOutputColorSpace1(&processor,output_space);
         let mut streams=Streams(Vec::with_capacity(layers.len()));
         for (i,layer) in layers.iter().enumerate(){
             let mut iv=D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::default();iv.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
