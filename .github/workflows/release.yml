@@ -1,60 +1,13 @@
-name: Release
+name: Linux release package
 
-# Cada commit «chore(release): vX.Y.Z» que llega a main (lo crea scripts/release.sh)
-# publica esa versión: compila la app, crea la etiqueta vX.Y.Z y la release con el
-# zip, su SHA-256 y las notas de los commits desde la versión anterior.
 on:
   push:
     branches: [main]
 
 permissions:
-  contents: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  build-macos:
-    if: startsWith(github.event.head_commit.message, 'chore(release):')
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check version
-        id: version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          subject=$(git log -1 --format=%s)
-          if [ "$subject" != "chore(release): v$version" ]; then
-            echo "::error::El commit es «$subject», pero Cargo.toml dice $version"
-            exit 1
-          fi
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "::error::v$version ya está publicada"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build and package
-        env:
-          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
-          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
-          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
-        run: ./scripts/package.sh
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-dist
-          path: dist/
-          if-no-files-found: error
-
   build-linux:
     if: startsWith(github.event.head_commit.message, 'chore(release):')
     runs-on: ubuntu-latest
@@ -95,31 +48,3 @@ jobs:
           name: linux-dist
           path: dist/*.deb*
           if-no-files-found: error
-
-  publish:
-    needs: [build-macos, build-linux]
-    if: startsWith(github.event.head_commit.message, 'chore(release):')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download packages
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          mkdir -p dist
-          cp artifacts/macos-dist/* dist/
-          cp artifacts/linux-dist/* dist/
-          zip="dist/Midulive-$version-macos-arm64.zip"
-          deb=$(ls dist/Midulive-$version-linux-*.deb | head -1)
-          gh release create "v$version" \
-            "$zip" "$zip.sha256" "$deb" "$deb.sha256" \
-            --target "$GITHUB_SHA" \
-            --title "Midulive $version" \
-            --notes-file dist/release-notes.md

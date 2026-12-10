@@ -12,6 +12,8 @@ use super::chat::Chat;
 use super::live_panel::LivePanel;
 use super::meters::{self, InputSignal, Meters};
 use super::twitch::Twitch;
+#[cfg(target_os = "macos")]
+use super::update::Updater;
 use super::youtube::YouTube;
 use super::{CopyItem, PasteItem, Redo, Undo};
 use super::{
@@ -186,6 +188,9 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
+    #[cfg(target_os = "macos")]
+    pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -283,6 +288,8 @@ impl MainView {
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
+        #[cfg(target_os = "macos")]
+        let updater = cx.new(|_| Updater::new(config.check_updates, weak.clone()));
         let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
@@ -314,6 +321,8 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            #[cfg(target_os = "macos")]
+            updater,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -510,8 +519,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
@@ -953,6 +962,22 @@ impl MainView {
         super::set_menus(cx);
         self.settings_changed(cx);
         cx.refresh_windows();
+    }
+
+    /// Ajustes → General: los avisos de macOS no salen en las capturas.
+    #[cfg(target_os = "macos")]
+    pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.hide_notifications = on;
+        self.engine.set_hide_notifications(on);
+        self.settings_changed(cx);
+    }
+
+    /// Ajustes → General: buscar versiones nuevas de la app.
+    #[cfg(target_os = "macos")]
+    pub fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.check_updates = on;
+        self.updater.update(cx, |u, cx| u.set_auto(on, cx));
+        self.settings_changed(cx);
     }
 
     pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {
@@ -1587,6 +1612,13 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        #[cfg(target_os = "macos")]
+        {
+            let updater = main.read(cx).updater.clone();
+            updater.update(cx, |u, cx| u.start(handle, cx));
+            // Desde el menú, también con el foco en un diálogo.
+            App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
+        }
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let _subs = vec![
@@ -1991,13 +2023,20 @@ fn clamp_dock_height(saved: f32, window_height: f32) -> f32 {
 
 struct TopBar {
     main: Entity<MainView>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 2 + cfg!(target_os = "macos") as usize],
 }
 
 impl TopBar {
     fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
         let live = main.read(cx).live_signal.clone();
-        let _subs = [cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(&live, |_, _, cx| cx.notify())];
+        #[cfg(target_os = "macos")]
+        let updater = main.read(cx).updater.clone();
+        let _subs = [
+            cx.observe(&main, |_, _, cx| cx.notify()),
+            cx.observe(&live, |_, _, cx| cx.notify()),
+            #[cfg(target_os = "macos")]
+            cx.observe(&updater, |_, _, cx| cx.notify()),
+        ];
         Self { main, _subs }
     }
 }
@@ -2045,6 +2084,11 @@ impl Render for TopBar {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .map(|el| {
+                        #[cfg(target_os = "macos")]
+                        let el = el.children(super::update::button(&m.updater, m.is_live(), cx));
+                        el
+                    })
                     .when(stats.streaming, |el| {
                         el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
                     })

@@ -363,6 +363,17 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
         })
         .unwrap();
     }
+    // Cada destino desplegado (cuenta, campos y opciones de su plataforma).
+    let ids: Vec<u64> = main.read_with(cx, |m, _| m.config.destinations.iter().map(|d| d.id).collect());
+    for id in ids {
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| settings::open_destination(m, id, window, cx));
+            frame(window, cx);
+            assert!(window.has_active_dialog(cx), "ajustes, destino {id}");
+            window.close_dialog(cx);
+        })
+        .unwrap();
+    }
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
@@ -746,6 +757,13 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
         let eco = m.config.video.eco_preview;
         m.toggle_eco_preview(cx);
         assert_eq!(m.config.video.eco_preview, !eco);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(m.config.hide_notifications, "activado por defecto");
+            m.set_hide_notifications(false, cx);
+            assert!(!m.config.hide_notifications);
+            m.set_hide_notifications(true, cx);
+        }
         let path = m.engine.start_record(&m.config).unwrap();
         m.set_fps(24, cx);
         assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");
@@ -893,12 +911,73 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     })
     .unwrap();
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    // Los destinos empiezan plegados: el cliente OAuth está dentro del de YouTube.
+    assert!(cx.debug_bounds("youtube-client-id").is_none());
+    let youtube = main.read_with(&cx, |m, _| m.config.destinations.iter().position(|d| d.platform == Platform::YouTube).unwrap());
+    let row = cx.debug_bounds(format!("settings-dest-{youtube}").leak()).expect("fila de YouTube");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
     let input = cx.debug_bounds("youtube-client-id").expect("campo del Client ID");
     cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
     cx.simulate_input("abc.apps");
     main.read_with(&cx, |m, _| assert_eq!(m.config.youtube_client.id, "abc.apps"));
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// En Ajustes → Emisión cada destino es una fila: al pulsarla se despliega, su
+/// interruptor no la despliega y, sin clave, en vez de activarse se despliega.
+#[gpui_kit::test]
+fn settings_destination_rows_expand(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let kick = config.destinations.iter().position(|d| d.platform == Platform::Kick).unwrap();
+    let twitch = config.destinations.iter().position(|d| d.platform == Platform::Twitch).unwrap();
+    config.destinations[kick].key = "live_x".into();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    // Ajustes va cacheado: un frame sin cambios no vuelve a anotar sus límites.
+    let redraw = |cx: &mut gpui_kit::VisualTestContext| {
+        main.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| frame(window, cx));
+    };
+    let click = |cx: &mut gpui_kit::VisualTestContext, selector: String| {
+        redraw(cx);
+        let bounds = cx.debug_bounds(selector.clone().leak()).unwrap_or_else(|| panic!("{selector}"));
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::default());
+    };
+    // Alto del destino: sólo la fila plegado; la fila y sus campos, desplegado.
+    let height = |cx: &mut gpui_kit::VisualTestContext, ix: usize| {
+        redraw(cx);
+        cx.debug_bounds(format!("settings-dest-block-{ix}").leak()).unwrap_or_else(|| panic!("destino {ix}")).size.height
+    };
+    let collapsed = height(&mut cx, kick);
+    assert_eq!(height(&mut cx, twitch), collapsed, "empiezan plegados");
+
+    // El interruptor de un destino con clave lo activa sin desplegar nada.
+    click(&mut cx, format!("settings-dest-on-{kick}"));
+    main.read_with(&cx, |m, _| assert!(m.config.destinations[kick].enabled));
+    assert_eq!(height(&mut cx, kick), collapsed, "Kick sigue plegado");
+
+    // Sin clave, el interruptor no lo activa: despliega el destino para ponérsela.
+    click(&mut cx, format!("settings-dest-on-{twitch}"));
+    main.read_with(&cx, |m, _| assert!(!m.config.destinations[twitch].enabled));
+    assert!(height(&mut cx, twitch) > collapsed * 3., "Twitch desplegado");
+
+    // Pulsar la fila la pliega; pulsar otra despliega sólo esa.
+    click(&mut cx, format!("settings-dest-{twitch}"));
+    assert_eq!(height(&mut cx, twitch), collapsed, "Twitch plegado");
+    click(&mut cx, format!("settings-dest-{kick}"));
+    assert!(height(&mut cx, kick) > collapsed, "Kick desplegado");
+    click(&mut cx, format!("settings-dest-{twitch}"));
+    assert!(height(&mut cx, twitch) > collapsed, "Twitch desplegado otra vez");
+    assert_eq!(height(&mut cx, kick), collapsed, "y Kick plegado");
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -934,4 +1013,86 @@ fn chat_source_styles(cx: &mut TestAppContext) {
     }
     assert_eq!(feed(&cx).background, ChatBackground::Bubbles);
     main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// El botón «Actualizar» sólo sale con una versión nueva, y se pinta en cada fase.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn update_button_follows_the_updater(cx: &mut TestAppContext) {
+    use super::update::Phase;
+    let (handle, main) = open(cx);
+    let updater = main.read_with(cx, |m, _| m.updater.clone());
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("update-button").is_some()
+    };
+    assert!(!shown(cx), "sin versión nueva no hay botón");
+    updater.update(cx, |u, cx| {
+        u.release = Some(crate::update::Release::sample("99.0.0", "## New\n\n- something\n"));
+        u.phase = Phase::Available;
+        cx.notify();
+    });
+    assert!(shown(cx), "con versión nueva");
+    for phase in [
+        Phase::Downloading(0.42),
+        Phase::Ready(std::path::PathBuf::from("/tmp/Midulive.app")),
+        Phase::Installing,
+        Phase::Failed("sin red".into()),
+    ] {
+        updater.update(cx, |u, cx| {
+            u.phase = phase.clone();
+            cx.notify();
+        });
+        assert!(shown(cx), "{phase:?}");
+    }
+    updater.update(cx, |u, cx| {
+        u.phase = Phase::Idle;
+        cx.notify();
+    });
+    assert!(!shown(cx), "Idle oculta el botón");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// El diálogo de novedades pinta cada versión con sus apartados.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn whats_new_lists_every_version(cx: &mut TestAppContext) {
+    use crate::update::{Changes, Version};
+    let (handle, main) = open(cx);
+    let change = |version: &str, date: Option<&str>, sections: Vec<(&str, Vec<&str>)>| Changes {
+        version: Version::parse(version).unwrap(),
+        page: format!("https://github.com/midudev/midulive/releases/tag/v{version}"),
+        date: date.map(str::to_string),
+        sections: sections
+            .into_iter()
+            .map(|(title, items)| (title.to_string(), items.into_iter().map(str::to_string).collect()))
+            .collect(),
+    };
+    let changes: std::rc::Rc<[Changes]> = vec![
+        change("0.5.0", Some("2026-12-20"), vec![("New", vec!["show what's new after updating"]), ("Fixes", vec!["fix the chat"])]),
+        change("0.4.0", None, vec![("Performance", vec!["lighter preview"])]),
+        change("0.3.1", Some("not a date"), vec![]),
+    ]
+    .into();
+    cx.update_window(handle, |_, window, cx| {
+        super::update::open_whats_new(changes, Version::parse("0.3.0").unwrap(), window, cx);
+        frame(window, cx);
+        assert!(window.has_active_dialog(cx), "se abre el diálogo");
+    })
+    .unwrap();
+    assert!(gpui_kit::VisualTestContext::from_window(handle, cx).debug_bounds("whats-new").is_some());
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// Un perfil abierto antes con una versión posterior anota esta sin enseñar nada.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn records_the_version_that_opened_the_profile(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.last_version = "99.0.0".into();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.read_with(cx, |m, _| assert_eq!(m.config.last_version, env!("CARGO_PKG_VERSION")));
+    cx.update_window(handle, |_, window, cx| assert!(!window.has_active_dialog(cx))).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
 }

@@ -32,6 +32,8 @@ pub mod consts;
 #[path = "cv_macos.rs"]
 pub mod cv;
 #[cfg(target_os = "macos")]
+pub mod fs;
+#[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
 pub mod iokit;
