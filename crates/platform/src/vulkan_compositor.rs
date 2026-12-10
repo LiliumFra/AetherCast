@@ -43,6 +43,23 @@ pub enum VulkanLayerContent<'a> {
     Nv12(Nv12Planes<'a>),
 }
 
+/// Forma de recorte/borde en píxeles del lienzo.
+#[derive(Clone, Copy, Debug)]
+pub struct VulkanShape {
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+    pub border: f32,
+    pub border_rgb: u32,
+}
+
+/// Sombra proyectada por una capa. `blur` y `alpha` están en coordenadas del lienzo.
+#[derive(Clone, Copy, Debug)]
+pub struct VulkanShadow {
+    pub blur: f32,
+    pub alpha: f32,
+}
+
 /// Capa en coordenadas de píxel del lienzo. `region` es el recorte UV [u0,v0,u1,v1].
 #[derive(Clone, Copy, Debug)]
 pub struct VulkanLayer<'a> {
@@ -53,6 +70,8 @@ pub struct VulkanLayer<'a> {
     pub h: f32,
     pub opacity: f32,
     pub region: [f32; 4],
+    pub shape: Option<VulkanShape>,
+    pub shadow: Option<VulkanShadow>,
 }
 
 /// NV12 devuelto en disposición compacta: plano Y seguido del plano UV.
@@ -808,6 +827,10 @@ struct LayerUniform {
     color: [f32; 4],
     conversion: [f32; 4],
     canvas: [f32; 4],
+    shape: [f32; 4],
+    quad: [f32; 4],
+    border: [f32; 4],
+    fx: [f32; 4],
 }
 
 #[repr(C)]
@@ -845,12 +868,37 @@ fn layer_uniform(layer: &VulkanLayer<'_>, width: u32, height: u32) -> LayerUnifo
             ],
         ),
     };
+    let shape = layer.shape.unwrap_or(VulkanShape {
+        w: layer.w,
+        h: layer.h,
+        radius: 0.0,
+        border: 0.0,
+        border_rgb: 0,
+    });
+    let shadow = layer.shadow.unwrap_or(VulkanShadow {
+        blur: 0.0,
+        alpha: 0.0,
+    });
     LayerUniform {
         dst: [layer.x, layer.y, layer.w, layer.h],
         region: layer.region,
         color,
         conversion,
         canvas: [width as f32, height as f32, 0.0, 0.0],
+        shape: [shape.w, shape.h, shape.radius, shape.border],
+        quad: [layer.w, layer.h, shadow.blur, shadow.alpha],
+        border: [
+            ((shape.border_rgb >> 16) & 255) as f32 / 255.0,
+            ((shape.border_rgb >> 8) & 255) as f32 / 255.0,
+            (shape.border_rgb & 255) as f32 / 255.0,
+            1.0,
+        ],
+        fx: [
+            f32::from(layer.shape.is_some() && layer.shadow.is_none()),
+            f32::from(layer.shadow.is_some()),
+            0.0,
+            0.0,
+        ],
     }
 }
 
@@ -871,16 +919,17 @@ fn upload_texture(
         return None;
     }
     let upload_stride = align(row_bytes, 256);
-    let mut padded = Vec::new();
+    let padded;
     let upload_data = if stride == upload_stride && data.len() >= stride * rows {
         data
     } else {
-        padded = vec![0u8; upload_stride * rows];
+        let mut repacked = vec![0u8; upload_stride * rows];
         for y in 0..rows {
             let src = y * stride;
-            padded[y * upload_stride..y * upload_stride + row_bytes]
+            repacked[y * upload_stride..y * upload_stride + row_bytes]
                 .copy_from_slice(&data[src..src + row_bytes]);
         }
+        padded = repacked;
         &padded
     };
     queue.write_texture(
@@ -952,6 +1001,10 @@ struct LayerUniform {
     color: vec4f,
     conversion: vec4f,
     canvas: vec4f,
+    shape: vec4f,
+    quad: vec4f,
+    border: vec4f,
+    fx: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> layer: LayerUniform;
@@ -959,6 +1012,7 @@ struct LayerUniform {
 struct VertexOut {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
+    @location(1) local: vec2f,
 };
 
 @vertex
@@ -975,12 +1029,57 @@ fn vs_quad(@builtin(vertex_index) index: u32) -> VertexOut {
     var out: VertexOut;
     out.position = vec4f(clip, 0.0, 1.0);
     out.uv = layer.region.xy + p * (layer.region.zw - layer.region.xy);
+    out.local = p;
     return out;
+}
+
+fn sat(v: f32) -> f32 {
+    return clamp(v, 0.0, 1.0);
+}
+
+// Distancia con signo (en px) al rectángulo redondeado centrado: negativa dentro.
+fn rounded_box(p: vec2f, half_size: vec2f, radius: f32) -> f32 {
+    let r = clamp(radius, 0.0, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + vec2f(r, r);
+    return length(max(q, vec2f(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn shadow_output(local: vec2f) -> vec4f {
+    let p = (local - vec2f(0.5, 0.5)) * layer.quad.xy;
+    let d = rounded_box(p, layer.shape.xy * 0.5, layer.shape.z);
+    let blur = max(layer.quad.z, 0.5);
+    let a = (1.0 - smoothstep(-blur, blur, d)) * layer.quad.w * layer.conversion.x;
+    return vec4f(0.0, 0.0, 0.0, a);
+}
+
+// Recorta/antialiasa la forma y sustituye el anillo del borde. Devuelve color
+// no premultiplicado porque el blend state aplica source-over con SrcAlpha.
+fn shaped_output(rgb: vec3f, alpha: f32, local: vec2f) -> vec4f {
+    if layer.fx.x < 0.5 {
+        return vec4f(rgb, alpha);
+    }
+    let p = (local - vec2f(0.5, 0.5)) * layer.quad.xy;
+    let d = rounded_box(p, layer.shape.xy * 0.5, layer.shape.z);
+    let outer = sat(0.5 - d);
+    let bw = layer.shape.w;
+    if bw <= 0.0 {
+        return vec4f(rgb, alpha * outer);
+    }
+    let inner = sat(0.5 - (d + bw));
+    let ring = max(outer - inner, 0.0);
+    let opacity = layer.conversion.x;
+    let out_alpha = alpha * inner + ring * opacity;
+    let premul = rgb * alpha * inner + layer.border.rgb * ring * opacity;
+    let out_rgb = premul / max(vec3f(out_alpha, out_alpha, out_alpha), vec3f(0.000001, 0.000001, 0.000001));
+    return vec4f(out_rgb, out_alpha);
 }
 
 @fragment
 fn fs_color(in: VertexOut) -> @location(0) vec4f {
-    return vec4f(layer.color.rgb, layer.color.a * layer.conversion.x);
+    if layer.fx.y > 0.5 {
+        return shadow_output(in.local);
+    }
+    return shaped_output(layer.color.rgb, layer.color.a * layer.conversion.x, in.local);
 }
 
 @group(0) @binding(1) var bgra_tex: texture_2d<f32>;
@@ -988,8 +1087,11 @@ fn fs_color(in: VertexOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_bgra(in: VertexOut) -> @location(0) vec4f {
+    if layer.fx.y > 0.5 {
+        return shadow_output(in.local);
+    }
     let c = textureSample(bgra_tex, bgra_sampler, in.uv);
-    return vec4f(c.rgb, c.a * layer.conversion.x);
+    return shaped_output(c.rgb, c.a * layer.conversion.x, in.local);
 }
 
 @group(0) @binding(1) var y_tex: texture_2d<f32>;
@@ -1024,7 +1126,10 @@ fn fs_nv12(in: VertexOut) -> @location(0) vec4f {
     let y = textureSample(y_tex, nv12_sampler, in.uv).r;
     let uv = textureSample(uv_tex, nv12_sampler, in.uv).rg;
     let rgb = clamp(nv12_to_rgb(y, uv.x, uv.y, layer.conversion.y, layer.conversion.z), vec3f(0.0), vec3f(1.0));
-    return vec4f(rgb, layer.conversion.x);
+    if layer.fx.y > 0.5 {
+        return shadow_output(in.local);
+    }
+    return shaped_output(rgb, layer.conversion.x, in.local);
 }
 
 struct ConvertParams {
@@ -1149,6 +1254,8 @@ mod tests {
             h: 64.0,
             opacity: 1.0,
             region: [0.0, 0.0, 1.0, 1.0],
+            shape: None,
+            shadow: None,
         };
         let frame = compositor
             .render_nv12(64, 64, &[layer], false, true)
@@ -1187,6 +1294,8 @@ mod tests {
                 h: 16.0,
                 opacity: 1.0,
                 region: [0.0, 0.0, 1.0, 1.0],
+                shape: None,
+                shadow: None,
             },
             VulkanLayer {
                 content: VulkanLayerContent::Bgra(BgraPlane {
@@ -1201,6 +1310,8 @@ mod tests {
                 h: 16.0,
                 opacity: 1.0,
                 region: [0.0, 0.0, 1.0, 1.0],
+                shape: None,
+                shadow: None,
             },
         ];
         let frame = compositor
@@ -1210,6 +1321,131 @@ mod tests {
         assert!(
             (25..=45).contains(&max_y),
             "Y inesperado para púrpura al 50%: {max_y}"
+        );
+    }
+
+    #[test]
+    fn clips_rounded_corners_on_vulkan() {
+        let _serial = test_lock();
+        let Ok(mut compositor) = VulkanCompositor::new() else {
+            eprintln!("wgpu/Vulkan no disponible; se omite máscara");
+            return;
+        };
+        let layer = VulkanLayer {
+            content: VulkanLayerContent::Color(0xff0000),
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+            opacity: 1.0,
+            region: [0.0, 0.0, 1.0, 1.0],
+            shape: Some(VulkanShape {
+                w: 64.0,
+                h: 64.0,
+                radius: 16.0,
+                border: 0.0,
+                border_rgb: 0xffffff,
+            }),
+            shadow: None,
+        };
+        let frame = compositor
+            .render_nv12(64, 64, &[layer], false, true)
+            .unwrap();
+        let corner = frame.data[0];
+        let center = frame.data[32 * 64 + 32];
+        assert!(
+            corner <= 20,
+            "la esquina redondeada no quedó recortada: {corner}"
+        );
+        assert!(
+            (55..=72).contains(&center),
+            "centro rojo inesperado: {center}"
+        );
+    }
+
+    #[test]
+    fn draws_shape_border_on_vulkan() {
+        let _serial = test_lock();
+        let Ok(mut compositor) = VulkanCompositor::new() else {
+            eprintln!("wgpu/Vulkan no disponible; se omite borde");
+            return;
+        };
+        let layer = VulkanLayer {
+            content: VulkanLayerContent::Color(0x0000ff),
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+            opacity: 1.0,
+            region: [0.0, 0.0, 1.0, 1.0],
+            shape: Some(VulkanShape {
+                w: 64.0,
+                h: 64.0,
+                radius: 0.0,
+                border: 8.0,
+                border_rgb: 0xffffff,
+            }),
+            shadow: None,
+        };
+        let frame = compositor
+            .render_nv12(64, 64, &[layer], false, true)
+            .unwrap();
+        let border = frame.data[32 * 64 + 4];
+        let center = frame.data[32 * 64 + 32];
+        assert!(border > 210, "borde blanco inesperado: {border}");
+        assert!(
+            (24..=45).contains(&center),
+            "interior azul inesperado: {center}"
+        );
+    }
+
+    #[test]
+    fn draws_shape_shadow_on_vulkan() {
+        let _serial = test_lock();
+        let Ok(mut compositor) = VulkanCompositor::new() else {
+            eprintln!("wgpu/Vulkan no disponible; se omite sombra");
+            return;
+        };
+        let background = VulkanLayer {
+            content: VulkanLayerContent::Color(0xffffff),
+            x: 0.0,
+            y: 0.0,
+            w: 64.0,
+            h: 64.0,
+            opacity: 1.0,
+            region: [0.0, 0.0, 1.0, 1.0],
+            shape: None,
+            shadow: None,
+        };
+        let shadow = VulkanLayer {
+            content: VulkanLayerContent::Color(0),
+            x: 15.0,
+            y: 17.7,
+            w: 34.0,
+            h: 34.0,
+            opacity: 1.0,
+            region: [0.0, 0.0, 1.0, 1.0],
+            shape: Some(VulkanShape {
+                w: 16.0,
+                h: 16.0,
+                radius: 0.0,
+                border: 0.0,
+                border_rgb: 0,
+            }),
+            shadow: Some(VulkanShadow {
+                blur: 6.0,
+                alpha: 0.8,
+            }),
+        };
+        let frame = compositor
+            .render_nv12(64, 64, &[background, shadow], false, true)
+            .unwrap();
+        let corner = frame.data[0];
+        let center = frame.data[32 * 64 + 32];
+        assert!(corner > 210, "fondo blanco inesperado: {corner}");
+        assert!(
+            (35..=90).contains(&center),
+            "sombra central inesperada: {center}"
         );
     }
 
@@ -1243,6 +1479,8 @@ mod tests {
             h: 16.0,
             opacity: 1.0,
             region: [0.0, 0.0, 1.0, 1.0],
+            shape: None,
+            shadow: None,
         };
         let frame = compositor
             .render_nv12(16, 16, &[layer], false, true)

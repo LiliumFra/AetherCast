@@ -21,6 +21,27 @@ enum LayerContent {
     Frame(PixelBuffer),
 }
 
+/// Forma a la que se recorta una capa (px de lienzo).
+#[derive(Clone, Copy)]
+struct Shape {
+    w: f32,
+    h: f32,
+    radius: f32,
+    border: f32,
+    border_rgb: u32,
+}
+
+#[derive(Clone, Default)]
+struct LayerFx {
+    /// Máscara de la persona (quitar el fondo). Todavía no hay modelo Linux,
+    /// pero conservar el dato mantiene la misma semántica de composición que macOS.
+    person: Option<PixelBuffer>,
+    /// Recorta a esta forma y dibuja su borde.
+    shape: Option<Shape>,
+    /// Capa de sombra: desenfoque (px de lienzo) y opacidad.
+    shadow: Option<(f32, f32)>,
+}
+
 /// Una capa ya resuelta: contenido + rectángulo de destino en coordenadas de lienzo.
 #[derive(Clone)]
 pub struct Layer {
@@ -31,6 +52,7 @@ pub struct Layer {
     h: f32,
     opacity: f32,
     region: [f32; 4],
+    fx: LayerFx,
 }
 
 const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
@@ -322,20 +344,65 @@ impl Compositor {
         }
         self.note_size(source.id, (iw, ih));
         let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
-        let mut layer = layer(LayerContent::Frame(frame), x, y, w, h, source.opacity);
-        layer.region = source.crop.uv((iw, ih));
+        let region = source.crop.uv((iw, ih));
+        let effects = &source.effects;
         // La máscara de persona todavía no tiene modelo Linux; cuando exista se
         // aplicará en la rasterización igual que en Metal. Conservar el argumento
         // evita que esa integración cambie `compose_at`.
-        let _ = person.filter(|_| source.effects.remove_background);
-        // Máscaras/bordes/sombras quedan pendientes en el compositor Linux; el
-        // recorte rectangular básico sí queda representado por `region`.
-        if source.effects.mask != Mask::None
-            || source.effects.border_width > 0.0
-            || source.effects.shadow
-        {
-            log::debug!("Efectos de forma aún no implementados en el compositor Linux");
+        let person = person.filter(|_| effects.remove_background);
+        let radius = match effects.mask {
+            Mask::None => 0.0,
+            Mask::Rounded => effects.radius.max(0.0),
+            Mask::Circle => 1.0e6,
+        };
+        let border = effects.border_width.clamp(0.0, w.min(h) / 2.0);
+        // El círculo es de verdad un círculo, centrado en la imagen (no una cápsula).
+        let (shape_w, shape_h) = if effects.mask == Mask::Circle {
+            (w.min(h), w.min(h))
+        } else {
+            (w, h)
+        };
+        let shape = Shape {
+            w: shape_w,
+            h: shape_h,
+            radius,
+            border,
+            border_rgb: effects.border_rgb,
+        };
+        if effects.shadow {
+            let blur = (w.min(h) * 0.05).clamp(6.0, 48.0);
+            let dy = blur * 0.45;
+            // La silueta de la persona proyecta su sombra en el mismo rectángulo;
+            // la forma, en uno ampliado para que quepa el desenfoque.
+            let (sx, sy, sw, sh) = if person.is_some() {
+                (x, y + dy, w, h)
+            } else {
+                (x - blur * 1.5, y - blur * 1.5 + dy, w + blur * 3.0, h + blur * 3.0)
+            };
+            let mut shadow = layer(
+                LayerContent::Color(0),
+                sx,
+                sy,
+                sw,
+                sh,
+                source.opacity,
+            );
+            shadow.region = region;
+            shadow.fx = LayerFx {
+                person: person.clone(),
+                shape: Some(shape),
+                shadow: Some((blur, 0.5)),
+            };
+            layers.push(shadow);
         }
+        let shaped = effects.mask != Mask::None || border > 0.0;
+        let mut layer = layer(LayerContent::Frame(frame), x, y, w, h, source.opacity);
+        layer.region = region;
+        layer.fx = LayerFx {
+            person,
+            shape: shaped.then_some(shape),
+            shadow: None,
+        };
         layers.push(layer);
     }
 
@@ -510,6 +577,7 @@ impl Compositor {
             h: h as f32,
             opacity: 1.0,
             region: FULL_REGION,
+            fx: LayerFx::default(),
         };
         self.render_layers(&[preview], w, h, Target::Preview(w, h))
     }
@@ -745,6 +813,17 @@ fn render_layers_vulkan(
             h: layer.h,
             opacity: layer.opacity,
             region: layer.region,
+            shape: layer.fx.shape.map(|shape| platform::vulkan_compositor::VulkanShape {
+                w: shape.w,
+                h: shape.h,
+                radius: shape.radius,
+                border: shape.border,
+                border_rgb: shape.border_rgb,
+            }),
+            shadow: layer
+                .fx
+                .shadow
+                .map(|(blur, alpha)| platform::vulkan_compositor::VulkanShadow { blur, alpha }),
         })
         .collect();
     let (bt601, video_range) = match target {
@@ -774,6 +853,7 @@ fn layer(content: LayerContent, x: f32, y: f32, w: f32, h: f32, opacity: f32) ->
         h,
         opacity,
         region: FULL_REGION,
+        fx: LayerFx::default(),
     }
 }
 
@@ -977,6 +1057,67 @@ fn sample(content: &LayerContent, u: f32, v: f32) -> Option<[u8; 4]> {
     }
 }
 
+fn rounded_box(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
+    let radius = radius.clamp(0.0, half_w.min(half_h));
+    let qx = px.abs() - half_w + radius;
+    let qy = py.abs() - half_h + radius;
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    outside + qx.max(qy).min(0.0) - radius
+}
+
+fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn shape_adjusted(
+    layer: &Layer,
+    src_rgb: [f32; 3],
+    source_alpha: f32,
+    local_x: f32,
+    local_y: f32,
+) -> Option<([f32; 3], f32)> {
+    let px = (local_x - 0.5) * layer.w;
+    let py = (local_y - 0.5) * layer.h;
+    let shape = layer.fx.shape.unwrap_or(Shape {
+        w: layer.w,
+        h: layer.h,
+        radius: 0.0,
+        border: 0.0,
+        border_rgb: 0,
+    });
+    let distance = rounded_box(px, py, shape.w * 0.5, shape.h * 0.5, shape.radius);
+    if let Some((blur, shadow_alpha)) = layer.fx.shadow {
+        let blur = blur.max(0.5);
+        let coverage = 1.0 - smoothstep(-blur, blur, distance);
+        let alpha = coverage * shadow_alpha * layer.opacity.clamp(0.0, 1.0);
+        return (alpha > 0.0).then_some(([0.0, 0.0, 0.0], alpha));
+    }
+    let Some(shape) = layer.fx.shape else {
+        return (source_alpha > 0.0).then_some((src_rgb, source_alpha));
+    };
+    let outer = (0.5 - distance).clamp(0.0, 1.0);
+    if shape.border <= 0.0 {
+        let alpha = source_alpha * outer;
+        return (alpha > 0.0).then_some((src_rgb, alpha));
+    }
+    let inner = (0.5 - (distance + shape.border)).clamp(0.0, 1.0);
+    let ring = (outer - inner).max(0.0);
+    let opacity = layer.opacity.clamp(0.0, 1.0);
+    let out_alpha = source_alpha * inner + ring * opacity;
+    if out_alpha <= 0.000001 {
+        return None;
+    }
+    let [br, bg, bb] = rgb(shape.border_rgb);
+    let border = [br as f32 / 255.0, bg as f32 / 255.0, bb as f32 / 255.0];
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let premul = src_rgb[i] * source_alpha * inner + border[i] * ring * opacity;
+        out[i] = premul / out_alpha;
+    }
+    Some((out, out_alpha))
+}
+
 fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer) {
     let x0 = layer.x.floor().max(0.0) as usize;
     let y0 = layer.y.floor().max(0.0) as usize;
@@ -995,15 +1136,17 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
             let Some([r, g, b, a]) = sample(&layer.content, u, v) else {
                 continue;
             };
-            let sa = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
-            if sa <= 0.0 {
+            let base_alpha = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
+            let rgbf = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+            let Some((srgb, sa)) = shape_adjusted(layer, rgbf, base_alpha, local_x, local_y)
+            else {
                 continue;
-            }
+            };
             let px = &mut dst[y * width + x];
             let da = px[3];
             let inv = 1.0 - sa;
-            for (out, src) in px.iter_mut().zip([r, g, b]) {
-                *out = (src as f32 / 255.0) * sa + *out * inv;
+            for (out, src) in px.iter_mut().zip(srgb) {
+                *out = src * sa + *out * inv;
             }
             px[3] = sa + da * inv;
         }
@@ -1128,4 +1271,108 @@ pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
         0.0
     };
     Some((width + pad, height + pad))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Mask, Source, SourceKind};
+
+    fn bgra_frame(width: u32, height: u32, rgba: [u8; 4]) -> PixelBuffer {
+        let pool = BufferPool::new(width, height, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap();
+        let mut out = pool.next_mut().unwrap();
+        {
+            let mut lock = out.lock().unwrap();
+            let mut plane = lock.plane_mut(0).unwrap();
+            for y in 0..height as usize {
+                let row = plane.row_mut(y, width as usize * 4).unwrap();
+                for px in row.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+                }
+            }
+        }
+        out.into_shared()
+    }
+
+    fn luma(frame: &PixelBuffer, x: usize, y: usize) -> u8 {
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        plane.row(y, frame.width())[x]
+    }
+
+    #[test]
+    fn compose_shape_effects_and_cpu_renderer_draws_them() {
+        let mut scene = Scene::new("Efectos");
+        let mut source = Source::new(
+            "Pantalla",
+            SourceKind::Display { display_id: 1, show_cursor: false, uuid: None },
+            (64, 64),
+        );
+        source.x = 16.0;
+        source.y = 16.0;
+        source.w = 32.0;
+        source.h = 32.0;
+        source.effects.mask = Mask::Rounded;
+        source.effects.radius = 8.0;
+        source.effects.border_width = 4.0;
+        source.effects.border_rgb = 0xffffff;
+        source.effects.shadow = true;
+        scene.sources.push(source);
+
+        let mut compositor = Compositor::new(GpuResources { vulkan: None });
+        compositor.set_canvas(64, 64);
+        let frame = bgra_frame(32, 32, [255, 0, 0, 255]);
+        let layers = compositor.compose(&scene, |_| {
+            Some(SourceFrame { frame: frame.clone(), person: None })
+        });
+        assert_eq!(layers.len(), 2, "sombra + contenido");
+        assert!(layers[0].fx.shadow.is_some());
+        assert!(layers[1].fx.shape.is_some());
+
+        let out = render_layers(&layers, 64, 64, Target::Program).unwrap();
+        let outside = luma(&out, 2, 2);
+        let border = luma(&out, 18, 32);
+        let center = luma(&out, 32, 32);
+        assert!(outside <= 40, "fuera debería quedar oscuro: {outside}");
+        assert!(border > 190, "borde blanco inesperado: {border}");
+        assert!((50..=80).contains(&center), "centro rojo inesperado: {center}");
+    }
+
+    #[test]
+    fn vulkan_renderer_draws_shape_effects_when_available() {
+        let Some(resources) = GpuResources::prepare() else {
+            return;
+        };
+        if resources.vulkan.is_none() {
+            return;
+        }
+        let mut scene = Scene::new("Efectos Vulkan");
+        let mut source = Source::new(
+            "Pantalla",
+            SourceKind::Display { display_id: 1, show_cursor: false, uuid: None },
+            (64, 64),
+        );
+        source.x = 16.0;
+        source.y = 16.0;
+        source.w = 32.0;
+        source.h = 32.0;
+        source.effects.mask = Mask::Rounded;
+        source.effects.radius = 8.0;
+        source.effects.border_width = 4.0;
+        source.effects.border_rgb = 0xffffff;
+        source.effects.shadow = true;
+        scene.sources.push(source);
+
+        let mut compositor = Compositor::new(resources);
+        compositor.set_canvas(64, 64);
+        let frame = bgra_frame(32, 32, [255, 0, 0, 255]);
+        let layers = compositor.compose(&scene, |_| {
+            Some(SourceFrame { frame: frame.clone(), person: None })
+        });
+        let out = compositor.render(&layers, Target::Program).unwrap();
+        let border = luma(&out, 18, 32);
+        let center = luma(&out, 32, 32);
+        assert!(border > 190, "borde Vulkan inesperado: {border}");
+        assert!((50..=80).contains(&center), "centro Vulkan inesperado: {center}");
+    }
 }

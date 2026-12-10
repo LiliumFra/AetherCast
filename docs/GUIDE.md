@@ -59,7 +59,7 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Effects and sources
 
-- **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen). Background removal is currently macOS-only; Linux effect rendering is still limited in the Vulkan/CPU compositor.
+- **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen). Background removal is currently macOS-only; rounded/circular masks, borders and shadows work in the Linux Vulkan/CPU compositor.
 - **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
 - **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured. Currently macOS-only while the Linux WebKitGTK/CEF backend is pending.
 
