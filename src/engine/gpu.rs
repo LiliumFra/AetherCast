@@ -15,6 +15,7 @@ pub enum Renderer {
     #[default]
     Pending,
     /// Compone en la GPU con este dispositivo Metal.
+    #[cfg(target_os = "macos")]
     Metal { name: String, registry_id: u64 },
     /// Compone en la GPU con Vulkan/wgpu.
     Vulkan { name: String },
@@ -28,6 +29,7 @@ pub enum Renderer {
 pub enum Thermal {
     #[default]
     Nominal,
+    #[cfg(target_os = "macos")]
     Fair,
     Serious,
     Critical,
@@ -70,10 +72,13 @@ impl GpuSampler {
         let now = Instant::now();
         if !self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900)) {
             self.last = Some(now);
+            #[cfg(target_os = "macos")]
             let registry_id = match renderer {
                 Renderer::Metal { registry_id, .. } => Some(*registry_id),
                 _ => None,
             };
+            #[cfg(not(target_os = "macos"))]
+            let registry_id = None;
             self.utilization = device_utilization(registry_id);
             self.avg = match (self.avg, self.utilization) {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
@@ -305,9 +310,12 @@ mod tests {
     use super::*;
     use crate::config::Canvas;
 
-    fn metal() -> GpuStats {
+    fn gpu() -> GpuStats {
         GpuStats {
+            #[cfg(target_os = "macos")]
             renderer: Renderer::Metal { name: "Apple M3".into(), registry_id: 1 },
+            #[cfg(target_os = "linux")]
+            renderer: Renderer::Vulkan { name: "Test GPU".into() },
             utilization: Some(30.),
             utilization_avg: Some(30.),
             ..GpuStats::default()
@@ -317,32 +325,32 @@ mod tests {
     #[test]
     fn todo_en_gpu_es_verde() {
         let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Hardware, hardware: Some(true), detail: None }];
-        assert!(diagnose(&metal(), &enc, EncoderKind::H264Hardware, 0).is_empty());
+        assert!(diagnose(&gpu(), &enc, EncoderKind::H264Hardware, 0).is_empty());
         assert_eq!(level(&[]), Level::Ok);
     }
 
     #[test]
     fn codificador_que_cae_a_cpu_es_rojo() {
         let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::HevcHardware, hardware: Some(false), detail: None }];
-        let f = diagnose(&metal(), &enc, EncoderKind::HevcHardware, 0);
+        let f = diagnose(&gpu(), &enc, EncoderKind::HevcHardware, 0);
         assert_eq!(level(&f), Level::Bad);
         assert!(f[0].title.contains("CPU"));
     }
 
     #[test]
     fn software_avisa_antes_y_durante_la_emision() {
-        let f = diagnose(&metal(), &[], EncoderKind::H264Software, 0);
+        let f = diagnose(&gpu(), &[], EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].action, Some(Fix::UseHardwareEncoder));
         let enc = [EncoderStatus { canvas: Canvas::Main, kind: EncoderKind::H264Software, hardware: Some(false), detail: None }];
-        let f = diagnose(&metal(), &enc, EncoderKind::H264Software, 0);
+        let f = diagnose(&gpu(), &enc, EncoderKind::H264Software, 0);
         assert_eq!(f.len(), 1, "el software elegido no es una caída a CPU");
         assert_eq!(level(&f), Level::Warn);
     }
 
     #[test]
     fn sin_metal_y_gpu_saturada() {
-        let mut gpu = metal();
+        let mut gpu = gpu();
         gpu.renderer = Renderer::Failed;
         gpu.utilization_avg = Some(97.);
         gpu.low_power_mode = true;

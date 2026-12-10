@@ -290,6 +290,10 @@ impl AudioInput {
         buf.one_sided = OneSided::default();
         buf.voice.reset();
         buf.clips.reset();
+        self.last_push_ns.store(0, Ordering::Relaxed);
+        for peak in &self.peak {
+            peak.store(0, Ordering::Relaxed);
+        }
         self.primed.store(false, Ordering::Relaxed);
     }
 
@@ -427,12 +431,14 @@ impl AudioInput {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn push_planar(&self, left: &[f32], right: &[f32], at: Instant) {
         self.reset_resampler_if_needed();
         let frames = left.len().min(right.len());
         self.push_with(frames, Some(at), |i| [left[i], right[i]]);
     }
 
+    #[cfg(target_os = "macos")]
     pub fn push_i16_interleaved(&self, samples: &[i16], channels: usize, at: Option<Instant>) {
         self.reset_resampler_if_needed();
         let s = |v: i16| v as f32 / 32768.0;

@@ -1129,7 +1129,9 @@ mod tests {
         for (profile, from) in [(H264Profile::Main, 0u64), (H264Profile::High, 30)] {
             let cfg = VideoEncoderConfig {
                 width: 320, height: 180, fps: 30, bitrate_kbps: 800, keyframe_sec: 1,
-                kind: EncoderKind::H264Hardware, profile, rate_control: RateControl::Abr, real_time: true, quality: None,
+                kind: EncoderKind::H264Hardware, profile, rate_control: RateControl::Abr, real_time: true,
+                #[cfg(target_os = "macos")]
+                quality: None,
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let encoder = VideoEncoder::new(&cfg, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();

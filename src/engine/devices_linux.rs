@@ -6,11 +6,13 @@
 //! `crates/platform` conforme se van completando.
 
 use super::audio::AudioInput;
-use super::capture::FrameSlot;
+use super::capture::{DisplayRef, FrameSlot};
 use crate::config::VideoSettings;
+use platform::mic::CaptureSource;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
@@ -110,49 +112,23 @@ pub fn main_display_id() -> u32 {
         .unwrap_or(0)
 }
 
-fn wayland_session() -> bool {
+pub fn wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind.eq_ignore_ascii_case("wayland"))
 }
 
-fn video_device_name(path: &std::path::Path) -> String {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
-    if let Some(index) = name.strip_prefix("video") {
-        let sys = format!("/sys/class/video4linux/{name}/name");
-        if let Ok(label) = std::fs::read_to_string(sys) {
-            let label = label.trim();
-            if !label.is_empty() {
-                return format!("{label} (/dev/video{index})");
-            }
-        }
-    }
-    format!("Cámara {name}")
-}
-
 pub fn list_cameras() -> Vec<DeviceInfo> {
-    let mut devices: Vec<_> = std::fs::read_dir("/dev")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            if !name.starts_with("video") || !name[5..].chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let path = entry.path();
-            Some(DeviceInfo { id: path.to_string_lossy().to_string(), name: video_device_name(&path) })
-        })
-        .collect();
-    devices.sort_by(|a, b| a.id.cmp(&b.id));
-    devices
+    platform::v4l2::list_devices().into_iter().map(|device| {
+        let id = device.path.to_string_lossy().into_owned();
+        DeviceInfo { name: format!("{} ({id})", device.name), id }
+    }).collect()
 }
 
-/// La enumeración de micrófonos llegará con el backend PipeWire/PulseAudio.
 pub fn list_microphones() -> Vec<DeviceInfo> {
     platform::mic::input_devices().into_iter().map(|device| DeviceInfo { id: device.id, name: device.name }).collect()
 }
 
 pub fn default_microphone() -> Option<DeviceInfo> {
-    list_microphones().into_iter().next()
+    platform::mic::default_input_device().map(|device| DeviceInfo { id: device.id, name: device.name })
 }
 
 /// En Linux no existe el uniqueID USB de CoreAudio. Se conserva la heurística
@@ -168,21 +144,21 @@ pub fn name_from_unique_id(id: &str) -> Option<String> {
 
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
-    Display { display: super::capture::DisplayRef, cursor: bool },
+    Display { display: DisplayRef, cursor: bool },
     Window(u32),
     SystemAudio,
 }
 
-/// Ciclo de vida de una captura de pantalla/ventana o audio del sistema.
-/// Los backends viven en `platform` y se detienen al soltar esta estructura.
 enum VideoCapture {
-    Portal(platform::pipewire::PortalCapture),
-    X11(platform::x11::X11Capture),
+    Portal { _capture: platform::pipewire::PortalCapture },
+    X11 { _capture: platform::x11::X11Capture },
 }
 
+/// Las sesiones se detienen al soltar sus handles de captura.
 pub struct ScreenCapture {
     target: ScreenTarget,
-    _system_audio: Option<platform::mic::MicCapture>,
+    system_audio: Option<platform::mic::MicCapture>,
+    audio_started: Instant,
     _video: Option<VideoCapture>,
 }
 
@@ -191,65 +167,73 @@ impl ScreenCapture {
         target: ScreenTarget,
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,
-        _video: &VideoSettings,
+        video: &VideoSettings,
         active: Option<Arc<AtomicBool>>,
     ) -> Self {
         let system_audio = if matches!(target, ScreenTarget::SystemAudio) {
             audio.and_then(|input| {
-                let id = platform::mic::default_monitor_id();
-                let input_cb = input.clone();
-                platform::mic::MicCapture::start(id.as_deref(), move |samples, channels, rate| {
-                    if channels == 0 || samples.is_empty() {
-                        return;
-                    }
-                    if rate == 48_000 {
-                        input_cb.push_interleaved(samples, channels, None);
-                    } else {
-                        let frames = samples.len() / channels;
-                        input_cb.push_resampled(frames, rate, None, |i| {
-                            if channels == 1 { [samples[i]; 2] } else { [samples[i * channels], samples[i * channels + 1]] }
-                        });
-                    }
-                })
+                let Some(id) = platform::mic::default_monitor_id() else {
+                    log::warn!("No se encontró una fuente de audio del sistema Linux");
+                    return None;
+                };
+                start_audio(CaptureSource::SystemMonitor(&id), input)
                 .map_err(|error| log::warn!("No se pudo capturar el audio del sistema Linux: {error}"))
                 .ok()
             })
         } else {
             None
         };
-        let video = if matches!(target, ScreenTarget::SystemAudio) {
-            None
-        } else {
-            slot.and_then(|slot| {
-                let cursor = matches!(target, ScreenTarget::Display { cursor: true, .. });
-                let active = active.clone();
-                let publish = move |frame| {
-                    if active.as_ref().is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire)) {
-                        slot.publish(frame);
-                    }
-                };
-                if wayland_session() {
-                    Some(VideoCapture::Portal(platform::pipewire::PortalCapture::start(cursor, publish)))
-                } else {
-                    let x11_target = match &target {
-                        ScreenTarget::Display { display, .. } => {
-                            let displays = platform::x11::displays().unwrap_or_default();
-                            let id = display.resolve(displays.iter().map(|display| display.id), |id| {
-                                displays.iter().find(|display| display.id == id).map(|display| display.name.clone()).unwrap_or_default()
-                            })?;
-                            platform::x11::X11Target::Display(id)
-                        }
-                        ScreenTarget::Window(id) => platform::x11::X11Target::Window(*id),
-                        ScreenTarget::SystemAudio => return None,
-                    };
-                    platform::x11::X11Capture::start(x11_target, cursor, _video.fps, publish)
-                        .map_err(|error| log::warn!("No se pudo iniciar la captura X11: {error}"))
-                        .ok()
-                        .map(VideoCapture::X11)
+        let video_capture = slot.and_then(|slot| {
+            let cursor = matches!(target, ScreenTarget::Display { cursor: true, .. });
+            let consuming = active.clone();
+            let publish = move |frame| {
+                if active.as_ref().is_none_or(|active| active.load(std::sync::atomic::Ordering::Acquire)) {
+                    slot.publish(frame);
                 }
-            })
-        };
-        Self { target, _system_audio: system_audio, _video: video }
+            };
+            if wayland_session() {
+                use platform::pipewire::{PortalCapture, PortalSource};
+                let source = match &target {
+                    ScreenTarget::Display { display, .. } => PortalSource::Monitor(match display {
+                        DisplayRef::Id(id) => Some(*id),
+                        DisplayRef::Uuid(_) => None,
+                    }),
+                    ScreenTarget::Window(id) => PortalSource::Window(*id),
+                    ScreenTarget::SystemAudio => return None,
+                };
+                return Some(VideoCapture::Portal {
+                    _capture: PortalCapture::start(source, cursor, video.fps, consuming, publish),
+                });
+            }
+            use platform::x11::{X11Capture, X11Target};
+            let target = match &target {
+                ScreenTarget::Display { display, .. } => {
+                    let displays = platform::x11::displays().unwrap_or_default();
+                    let id = display.resolve(displays.iter().map(|display| display.id), |id| {
+                        displays.iter().find(|display| display.id == id).map(|display| display.name.clone()).unwrap_or_default()
+                    })?;
+                    X11Target::Display(id)
+                }
+                ScreenTarget::Window(id) => X11Target::Window(*id),
+                ScreenTarget::SystemAudio => return None,
+            };
+            X11Capture::start(target, cursor, video.fps, publish)
+                .map(|capture| VideoCapture::X11 { _capture: capture })
+                .map_err(|error| log::warn!("No se pudo iniciar la captura X11: {error}"))
+                .ok()
+        });
+        Self { target, system_audio, audio_started: Instant::now(), _video: video_capture }
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        if !matches!(self.target, ScreenTarget::SystemAudio) || self.audio_started.elapsed() < Duration::from_secs(3) {
+            return false;
+        }
+        let monitor = platform::mic::default_monitor_id();
+        match &self.system_audio {
+            Some(stream) => stream.failed() || monitor.is_some_and(|id| id != stream.device_id()),
+            None => monitor.is_some(),
+        }
     }
 }
 
@@ -259,70 +243,79 @@ impl Drop for ScreenCapture {
     }
 }
 
+fn start_audio(source: CaptureSource<'_>, input: Arc<AudioInput>) -> Result<platform::mic::MicCapture, String> {
+    platform::mic::MicCapture::start(source, move |samples, channels, rate| {
+        if channels == 0 || samples.is_empty() {
+            return;
+        }
+        if rate == 48_000 {
+            input.push_interleaved(samples, channels, None);
+        } else {
+            let frames = samples.len() / channels;
+            input.push_resampled(frames, rate, None, |i| {
+                if channels == 1 {
+                    [samples[i]; 2]
+                } else {
+                    [samples[i * channels], samples[i * channels + 1]]
+                }
+            });
+        }
+    })
+}
+
 pub struct AvCapture {
-    video: bool,
-    wanted: Option<String>,
     _camera: Option<platform::v4l2::CameraCapture>,
-    _mic: Option<platform::mic::MicCapture>,
+    mic: Option<platform::mic::MicCapture>,
+    mic_request: Option<(Option<String>, Instant)>,
 }
 
 impl AvCapture {
     pub fn camera(device_id: &str, slot: Arc<FrameSlot>, _canvas: (u32, u32), active: Arc<AtomicBool>) -> Self {
-        let wanted = Some(device_id.to_string()).filter(|s| !s.is_empty());
-        let path = wanted.clone().unwrap_or_default();
-        let callback_slot = slot.clone();
-        let camera = match platform::v4l2::CameraCapture::start(&path, move |frame| {
+        let camera = match platform::v4l2::CameraCapture::start(device_id, move |frame| {
             if active.load(std::sync::atomic::Ordering::Acquire) {
-                callback_slot.publish(frame);
+                slot.publish(frame);
             }
         }) {
             Ok(camera) => Some(camera),
             Err(error) => {
-                log::warn!("No se pudo iniciar la cámara {}: {error}", if path.is_empty() { "predeterminada" } else { &path });
+                log::warn!("No se pudo iniciar la cámara {}: {error}", if device_id.is_empty() { "predeterminada" } else { device_id });
                 None
             }
         };
-        Self { video: true, wanted, _camera: camera, _mic: None }
+        Self { _camera: camera, mic: None, mic_request: None }
     }
 
     pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
-        let mic_input = input.clone();
-        let mic = match platform::mic::MicCapture::start(device_id, move |samples, channels, rate| {
-            if channels == 0 || samples.is_empty() {
-                return;
-            }
-            if rate == 48_000 {
-                mic_input.push_interleaved(samples, channels, None);
-            } else {
-                let frames = samples.len() / channels;
-                mic_input.push_resampled(frames, rate, None, |i| {
-                    if channels == 1 {
-                        [samples[i]; 2]
-                    } else {
-                        [samples[i * channels], samples[i * channels + 1]]
-                    }
-                });
-            }
-        }) {
-            Ok(mic) => Some(mic),
-            Err(error) => {
-                log::warn!("No se pudo iniciar el micrófono Linux: {error}");
-                None
-            }
+        let result = match device_id {
+            Some(id) => start_audio(CaptureSource::Microphone(Some(id)), input.clone()).or_else(|error| {
+                log::warn!("No se pudo abrir el micrófono elegido, se usa el predeterminado: {error}");
+                start_audio(CaptureSource::Microphone(None), input)
+            }),
+            None => start_audio(CaptureSource::Microphone(None), input),
         };
-        Self { video: false, wanted: device_id.map(str::to_string), _camera: None, _mic: mic }
+        let mic = result.map_err(|error| log::warn!("No se pudo iniciar el micrófono Linux: {error}")).ok();
+        Self { _camera: None, mic, mic_request: Some((device_id.map(str::to_owned), Instant::now())) }
     }
 
-    pub fn needs_restart(&self, _follow_default: bool) -> bool {
-        false
-    }
-
-    pub fn is_camera(&self) -> bool {
-        self.video
-    }
-
-    #[allow(dead_code)]
-    fn wanted(&self) -> Option<&str> {
-        self.wanted.as_deref()
+    pub fn needs_restart(&self, follow_default: bool) -> bool {
+        let Some((wanted, started)) = &self.mic_request else { return false };
+        if started.elapsed() < Duration::from_secs(3) {
+            return false;
+        }
+        let current = match &self.mic {
+            Some(stream) if stream.failed() => return true,
+            Some(stream) => Some(stream.device_id()),
+            None => None,
+        };
+        if let Some(wanted) = wanted {
+            if current == Some(wanted) {
+                return false;
+            }
+            if platform::mic::input_devices().iter().any(|device| device.id == *wanted) {
+                return true;
+            }
+        }
+        (follow_default || current.is_none())
+            && platform::mic::default_input_device().is_some_and(|device| Some(device.id.as_str()) != current)
     }
 }

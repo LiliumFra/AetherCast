@@ -329,6 +329,7 @@ impl RecordQuality {
     /// Calidad constante de VideoToolbox (`kVTCompressionPropertyKey_Quality`, 0..1)
     /// para grabación local: mantiene QP bajo desde el primer fotograma clave.
     /// `None` cuando reutiliza el codificador de emisión.
+    #[cfg(target_os = "macos")]
     pub fn vt_quality(self) -> Option<f32> {
         match self {
             RecordQuality::SameAsStream => None,

@@ -6,16 +6,49 @@
 //! cuando el driver exporte DMA-BUF.
 
 use crate::cv::{BufferPool, ColorMatrix, PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use v4l::buffer::Type;
+use v4l::capability::Flags;
 use v4l::format::FourCC;
 use v4l::io::traits::CaptureStream;
 use v4l::prelude::MmapStream;
 use v4l::video::Capture;
 use v4l::{Device, Format};
+
+const CAPTURE_FORMATS: [FourCC; 3] = [FourCC { repr: *b"NV12" }, FourCC { repr: *b"YUYV" }, FourCC { repr: *b"MJPG" }];
+
+pub struct VideoDevice {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+pub fn list_devices() -> Vec<VideoDevice> {
+    let mut devices: Vec<_> = std::fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let index = entry.file_name().to_str()?.strip_prefix("video")?.parse::<u32>().ok()?;
+            let path = entry.path();
+            let device = Device::with_path(&path).ok()?;
+            let caps = device.query_caps().ok()?;
+            // La capacidad del nodo descarta los nodos de metadatos UVC, aunque
+            // compartan nombre y capacidades globales con el de imagen.
+            if !caps.capabilities.contains(Flags::VIDEO_CAPTURE | Flags::STREAMING)
+                || !device.enum_formats().ok()?.iter().any(|format| CAPTURE_FORMATS.contains(&format.fourcc))
+            {
+                return None;
+            }
+            Some((index, VideoDevice { name: caps.card, path }))
+        })
+        .collect();
+    devices.sort_unstable_by_key(|(index, _)| *index);
+    devices.into_iter().map(|(_, device)| device).collect()
+}
 
 pub struct CameraCapture {
     stop: Arc<AtomicBool>,
@@ -25,7 +58,11 @@ pub struct CameraCapture {
 impl CameraCapture {
     /// Abre `path` (`/dev/videoN`; vacío elige la primera) y entrega frames NV12.
     pub fn start(path: &str, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<Self, String> {
-        let path = if path.is_empty() { first_video_device().ok_or("no hay cámaras V4L2")? } else { path.to_string() };
+        let path = if path.is_empty() {
+            list_devices().into_iter().next().ok_or("no hay cámaras V4L2 compatibles")?.path
+        } else {
+            PathBuf::from(path)
+        };
         // Abrir y negociar el formato antes de crear el hilo: los errores de
         // permiso/dispositivo llegan al arranque y no hace falta esperar para
         // distinguir una cámara sana de una que aún no ha entregado su primer frame.
@@ -33,12 +70,11 @@ impl CameraCapture {
         let format = choose_format(&dev)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
-        let log_path = path.clone();
         let thread = std::thread::Builder::new()
             .name("midulive-v4l2".into())
             .spawn(move || {
                 if let Err(error) = capture_loop(dev, format, stop_thread, on_frame) {
-                    log::warn!("Cámara {log_path}: {error}");
+                    log::warn!("Cámara {}: {error}", path.display());
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -55,28 +91,14 @@ impl Drop for CameraCapture {
     }
 }
 
-fn first_video_device() -> Option<String> {
-    let mut paths: Vec<_> = std::fs::read_dir("/dev").ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.to_string();
-            (name.starts_with("video") && name[5..].chars().all(|c| c.is_ascii_digit()))
-                .then(|| entry.path().to_string_lossy().to_string())
-        })
-        .collect();
-    paths.sort();
-    paths.into_iter().next()
-}
-
 fn choose_format(dev: &Device) -> Result<Format, String> {
     let supported = dev.enum_formats().map_err(|e| e.to_string())?;
     let supported_codes: Vec<FourCC> = supported.iter().map(|f| f.fourcc).collect();
-    let wanted = [b"NV12", b"YUYV", b"MJPG"].map(FourCC::new);
     let current = dev.format().map_err(|e| e.to_string())?;
-    if wanted.contains(&current.fourcc) {
+    if CAPTURE_FORMATS.contains(&current.fourcc) {
         return Ok(current);
     }
-    let Some(&fourcc) = wanted.iter().find(|f| supported_codes.contains(f)) else {
+    let Some(&fourcc) = CAPTURE_FORMATS.iter().find(|f| supported_codes.contains(f)) else {
         let names = supported.iter().map(|f| f.fourcc.to_string()).collect::<Vec<_>>().join(", ");
         return Err(format!("formato no admitido (soporta: {names}); se necesita NV12, YUYV o MJPEG"));
     };

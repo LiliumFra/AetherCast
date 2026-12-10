@@ -6,7 +6,7 @@
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
-use crate::engine::Engine;
+use crate::engine::{Engine, FrameHealth};
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
@@ -341,6 +341,10 @@ pub fn run(args: &[String]) -> i32 {
     println!("preview={preview:?} bitrates={:?}", engine.stats().bitrates);
     let health = engine.frame_health(&config.scenes[0]);
     println!("estado de las fuentes: {health:?}");
+    let missing_capture = config.scenes[0].sources.iter().find(|source| {
+        matches!(source.kind, SourceKind::Display { .. } | SourceKind::Window { .. })
+            && !health.iter().any(|(id, status)| *id == source.id && *status != FrameHealth::Missing)
+    });
     if let Some(path) = &snapshot {
         save_png(engine.preview_frame(preview_canvas), path);
     }
@@ -354,6 +358,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     println!("ARCHIVO {}", path.display());
     engine.shutdown();
+    if let Some(source) = missing_capture {
+        eprintln!("FALLO: la fuente «{}» no entregó imágenes", source.name);
+        return 1;
+    }
     0
 }
 

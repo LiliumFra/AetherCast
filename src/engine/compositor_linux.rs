@@ -588,16 +588,7 @@ impl Compositor {
         ph: u32,
     ) -> Option<PixelBuffer> {
         let (w, h) = (pw.max(1), ph.max(1));
-        let preview = Layer {
-            content: LayerContent::Frame(output.clone()),
-            x: 0.0,
-            y: 0.0,
-            w: w as f32,
-            h: h as f32,
-            opacity: 1.0,
-            region: FULL_REGION,
-            fx: LayerFx::default(),
-        };
+        let preview = self.full_layer(output.clone(), 1.0);
         self.render_layers(&[preview], w, h, Target::Preview(w, h), false)
     }
 
@@ -609,6 +600,31 @@ impl Compositor {
         target: Target,
         gpu_output: bool,
     ) -> Option<PixelBuffer> {
+        let scaled;
+        let layers = if matches!(target, Target::Preview(..)) && (width, height) != self.canvas {
+            let sx = width as f32 / self.canvas.0.max(1) as f32;
+            let sy = height as f32 / self.canvas.1.max(1) as f32;
+            let scale = sx.min(sy);
+            scaled = layers.iter().cloned().map(|mut layer| {
+                layer.x *= sx;
+                layer.y *= sy;
+                layer.w *= sx;
+                layer.h *= sy;
+                if let Some(shape) = &mut layer.fx.shape {
+                    shape.w *= sx;
+                    shape.h *= sy;
+                    shape.radius *= scale;
+                    shape.border *= scale;
+                }
+                if let Some((blur, _)) = &mut layer.fx.shadow {
+                    *blur *= scale;
+                }
+                layer
+            }).collect::<Vec<_>>();
+            scaled.as_slice()
+        } else {
+            layers
+        };
         if !self.vulkan_failed
             && let Some(vulkan) = &self.resources.vulkan
         {
@@ -995,10 +1011,21 @@ fn font() -> Option<ab_glyph::FontArc> {
             "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
         ];
-        PATHS.iter().find_map(|path| {
+        let load_font = |path: &str| {
             std::fs::read(path)
                 .ok()
                 .and_then(|data| ab_glyph::FontArc::try_from_vec(data).ok())
+        };
+        PATHS.iter().copied().find_map(load_font).or_else(|| {
+            // Fontconfig descubre las fuentes de otras distribuciones y las del usuario.
+            let matches = std::process::Command::new("fc-match")
+                .args(["--sort", "--format", "%{file}\n", "sans-serif:style=Regular"])
+                .output()
+                .ok()?;
+            if !matches.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&matches.stdout).lines().find_map(load_font)
         })
     })
     .clone()
@@ -1441,6 +1468,19 @@ mod tests {
         let lock = frame.lock_read().unwrap();
         let plane = lock.plane(0).unwrap();
         plane.row(y, frame.width())[x]
+    }
+
+    #[test]
+    fn preview_scales_the_entire_canvas_instead_of_clipping_the_far_edge() {
+        let mut compositor = Compositor::new(GpuResources { vulkan: None });
+        compositor.set_canvas(128, 72);
+        let background = layer(LayerContent::Color(0xFF0000), 0.0, 0.0, 128.0, 72.0, 1.0);
+        let marker = layer(LayerContent::Color(0x00FF00), 96.0, 48.0, 32.0, 24.0, 1.0);
+        let (preview, _) = compositor.render_frame(&[background, marker], Target::Preview(64, 36), None).unwrap();
+        let lock = preview.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        assert_eq!(&plane.row(4, 256)[16..20], &[0, 0, 255, 255]);
+        assert_eq!(&plane.row(30, 256)[240..244], &[0, 255, 0, 255]);
     }
 
     #[test]

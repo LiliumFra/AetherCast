@@ -59,7 +59,7 @@ Requires macOS 14 or later on Apple Silicon.
 
 ```sh
 git clone https://github.com/midudev/midulive && cd midulive
-cargo run --release
+forge run --release
 ```
 
 Signing in to Twitch or YouTube needs your own app credentials in `.env.local`: see [Development](docs/DEVELOPMENT.md#platform-credentials).

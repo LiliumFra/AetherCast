@@ -85,6 +85,7 @@ impl FrameSlot {
     }
 
     /// El compositor elige la imagen por su PTS en el mismo tick para ambos lienzos.
+    #[cfg(any(target_os = "macos", test))]
     pub fn schedule(&self, at: Instant, frame: PixelBuffer) {
         let mut queue = self.scheduled.lock();
         // Un dispositivo puede reiniciar su reloj al reconectarse.

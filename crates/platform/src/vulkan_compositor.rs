@@ -124,7 +124,7 @@ pub struct VulkanCompositor {
     // última referencia del contexto wgpu, el driver puede segfaultar al salir.
     targets: HashMap<(u32, u32, bool, bool), TargetResources>,
     retired_targets: Vec<TargetResources>,
-    retired_frames: Vec<FrameKeepalive>,
+    retired_frames: Vec<(wgpu::SubmissionIndex, FrameKeepalive)>,
     color_pipeline: wgpu::RenderPipeline,
     bgra_pipeline: wgpu::RenderPipeline,
     nv12_pipeline: wgpu::RenderPipeline,
@@ -385,23 +385,24 @@ impl VulkanCompositor {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(format!("tamaño de lienzo no admitido {width}x{height}"));
         }
+        self.reclaim_in_flight()?;
         if !self
             .targets
             .contains_key(&(width, height, bt601, video_range))
-            && self.targets.len() >= 8
+            && self.targets.len() >= 4
         {
             self.retire_current_targets();
         }
         self.ensure_target(width, height, bt601, video_range)?;
-        let (texture, keepalive) = {
+        let (texture, submission, keepalive) = {
             let target = self
                 .targets
                 .get(&(width, height, bt601, video_range))
                 .ok_or("target Vulkan no inicializado")?;
-            let (_, keepalive) = self.render_color_layers(width, height, layers, target)?;
-            (target.color_texture.clone(), keepalive)
+            let (submission, keepalive) = self.render_color_layers(width, height, layers, target)?;
+            (target.color_texture.clone(), submission, keepalive)
         };
-        self.retire_keepalive(keepalive);
+        self.retired_frames.push((submission, keepalive));
         Ok(texture)
     }
 
@@ -422,7 +423,7 @@ impl VulkanCompositor {
         if !self
             .targets
             .contains_key(&(width, height, bt601, video_range))
-            && self.targets.len() >= 8
+            && self.targets.len() >= 4
         {
             self.retire_current_targets();
         }
@@ -444,6 +445,7 @@ impl VulkanCompositor {
             })
             .map_err(|error| format!("falló la espera del render Vulkan: {error}"))?;
         drop(render_keepalive);
+        self.retired_frames.clear();
         self.retired_targets.clear();
 
         let stride = align(width as usize * 4, 256);
@@ -520,7 +522,7 @@ impl VulkanCompositor {
         if !self
             .targets
             .contains_key(&(width, height, bt601, video_range))
-            && self.targets.len() >= 8
+            && self.targets.len() >= 4
         {
             self.retire_current_targets();
         }
@@ -539,6 +541,7 @@ impl VulkanCompositor {
             })
             .map_err(|error| format!("falló la espera del render Vulkan: {error}"))?;
         drop(render_keepalive);
+        self.retired_frames.clear();
         self.retired_targets.clear();
         let mut encoder = self
             .device
@@ -863,17 +866,25 @@ impl VulkanCompositor {
         self.retired_targets.extend(old_targets.into_values());
     }
 
-    fn retire_keepalive(&mut self, keepalive: FrameKeepalive) {
-        if self
+    fn reclaim_in_flight(&mut self) -> Result<(), String> {
+        let idle = self
             .device
             .poll(wgpu::PollType::Poll)
             .map(|status| status.is_queue_empty())
-            .unwrap_or(false)
-        {
-            self.retired_frames.clear();
-            self.retired_targets.clear();
+            .map_err(|error| format!("falló el sondeo del compositor Vulkan: {error}"))?;
+        if !idle {
+            if self.retired_frames.len() < 3 {
+                return Ok(());
+            }
+            let (submission, _) = self.retired_frames.last().expect("submissions en vuelo");
+            self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(std::time::Duration::from_secs(10)),
+            }).map_err(|error| format!("falló la espera de recursos Vulkan en vuelo: {error}"))?;
         }
-        self.retired_frames.push(keepalive);
+        self.retired_frames.clear();
+        self.retired_targets.clear();
+        Ok(())
     }
 
     fn ensure_target(

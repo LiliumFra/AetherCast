@@ -48,8 +48,9 @@ pub struct VulkanContext {
     entry: Entry,
     instance: Instance,
     device: ash::Device,
-    physical_device: vk::PhysicalDevice,
+    #[cfg(test)]
     queue: vk::Queue,
+    #[cfg(test)]
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     info: VulkanInfo,
 }
@@ -93,20 +94,28 @@ impl VulkanContext {
         // SAFETY: physical device y queue family proceden de la enumeración;
         // no activamos extensiones ni features todavía. El dispositivo se
         // destruye antes que la instancia en Drop.
-        let device =
-            unsafe { instance.create_device(selected.physical_device, &device_info, None) }
-                .map_err(|error| format!("no se pudo crear el dispositivo Vulkan: {error}"))?;
+        let device = match unsafe { instance.create_device(selected.physical_device, &device_info, None) } {
+            Ok(device) => device,
+            Err(error) => {
+                // SAFETY: ningún dispositivo lógico llegó a crearse.
+                unsafe { instance.destroy_instance(None) };
+                return Err(format!("no se pudo crear el dispositivo Vulkan: {error}"));
+            }
+        };
         // SAFETY: el dispositivo y la familia existen; queue 0 fue creada arriba.
+        #[cfg(test)]
         let queue = unsafe { device.get_device_queue(selected.queue_family_index, 0) };
         // SAFETY: consulta de memoria de un physical device válido.
+        #[cfg(test)]
         let memory_properties =
             unsafe { instance.get_physical_device_memory_properties(selected.physical_device) };
         Ok(Self {
             entry,
             instance,
             device,
-            physical_device: selected.physical_device,
+            #[cfg(test)]
             queue,
+            #[cfg(test)]
             memory_properties,
             info: selected.info,
         })
@@ -121,7 +130,8 @@ impl VulkanContext {
     }
 
     /// Índice de tipo de memoria para asignaciones internas de este crate.
-    pub(crate) fn memory_type_index(
+    #[cfg(test)]
+    fn memory_type_index(
         &self,
         type_bits: u32,
         required: vk::MemoryPropertyFlags,
@@ -133,35 +143,19 @@ impl VulkanContext {
                     .contains(required)
         })
     }
-
-    /// Acceso interno para los módulos Vulkan de este crate. No es API pública
-    /// del crate principal: las operaciones seguras se construirán encima.
-    pub(crate) fn device(&self) -> &ash::Device {
-        &self.device
-    }
-
-    pub(crate) fn instance(&self) -> &Instance {
-        &self.instance
-    }
-
-    pub(crate) fn physical_device(&self) -> vk::PhysicalDevice {
-        self.physical_device
-    }
-
-    pub(crate) fn graphics_queue(&self) -> vk::Queue {
-        self.queue
-    }
 }
 
 /// Buffer GPU interno con memoria visible desde CPU. Sirve para staging y para
 /// validar que la cola gráfica ejecuta comandos antes de construir pipelines.
-pub(crate) struct VulkanBuffer {
+#[cfg(test)]
+struct VulkanBuffer {
     device: ash::Device,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     size: u64,
 }
 
+#[cfg(test)]
 impl VulkanBuffer {
     pub(crate) fn new(
         context: &VulkanContext,
@@ -262,6 +256,7 @@ impl VulkanBuffer {
     }
 }
 
+#[cfg(test)]
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
         // SAFETY: ambos recursos pertenecen a este objeto; `VulkanContext` vive
@@ -275,11 +270,12 @@ impl Drop for VulkanBuffer {
 
 /// Ejecuta comandos una vez y espera a la cola. Es lento pero suficiente para
 /// staging/inicialización; el compositor usará comandos reutilizados y fences.
-pub(crate) fn run_commands(
+#[cfg(test)]
+fn run_commands(
     context: &VulkanContext,
     record: impl FnOnce(&ash::Device, vk::CommandBuffer),
 ) -> Result<(), String> {
-    let device = context.device();
+    let device = &context.device;
     let pool_info = vk::CommandPoolCreateInfo::default()
         .flags(
             vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER

@@ -10,7 +10,7 @@ use super::palette;
 use super::settings;
 use super::chat::Chat;
 use super::live_panel::LivePanel;
-use super::meters::{self, Meters};
+use super::meters::{self, InputSignal, Meters};
 use super::twitch::Twitch;
 use super::youtube::YouTube;
 use super::{CopyItem, PasteItem, Redo, Undo};
@@ -133,6 +133,24 @@ struct Drag {
     start_crop: Crop,
 }
 
+struct AudioDeviceProbe {
+    mics: Vec<DeviceInfo>,
+    default_mic: Option<DeviceInfo>,
+    #[cfg(target_os = "linux")]
+    system_output: Option<String>,
+}
+
+impl AudioDeviceProbe {
+    fn read() -> Self {
+        Self {
+            mics: devices::list_microphones(),
+            default_mic: devices::default_microphone(),
+            #[cfg(target_os = "linux")]
+            system_output: ::platform::mic::default_output_name(),
+        }
+    }
+}
+
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
 pub struct MainView {
     pub config: Config,
@@ -142,14 +160,15 @@ pub struct MainView {
     /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
+    #[cfg(target_os = "linux")]
+    system_output: Option<String>,
     drag: Option<Drag>,
     dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Micros y predeterminado leídos en segundo plano (ver `tick`), y si hay
-    /// una lectura en curso.
-    device_probe: std::sync::Arc<parking_lot::Mutex<Option<(Vec<DeviceInfo>, Option<DeviceInfo>)>>>,
+    /// Dispositivos de audio leídos fuera del hilo de la interfaz (ver `tick`).
+    device_probe: std::sync::Arc<parking_lot::Mutex<Option<AudioDeviceProbe>>>,
     probing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) enumerating_devices: bool,
@@ -271,13 +290,16 @@ impl MainView {
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
         let audio_signal = cx.new(|_| Ticker);
+        let audio_devices = AudioDeviceProbe::read();
         let mut this = Self {
             config,
             engine,
             selected: None,
             stats: Stats::default(),
-            mics: devices::list_microphones(),
-            default_mic: devices::default_microphone(),
+            mics: audio_devices.mics,
+            default_mic: audio_devices.default_mic,
+            #[cfg(target_os = "linux")]
+            system_output: audio_devices.system_output,
             drag: None,
             dirty: false,
             saving: Default::default(),
@@ -321,14 +343,23 @@ impl MainView {
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
         // ventana. Lo leído llega en el siguiente tick.
         let probed = self.device_probe.lock().take();
-        let (mics, default_mic) = probed.unwrap_or_else(|| (self.mics.clone(), self.default_mic.clone()));
+        let audio_devices_changed = probed.is_some_and(|probe| {
+            let changed = probe.mics != self.mics || probe.default_mic != self.default_mic;
+            self.mics = probe.mics;
+            self.default_mic = probe.default_mic;
+            #[cfg(target_os = "linux")]
+            let changed = changed || self.system_output != probe.system_output;
+            #[cfg(target_os = "linux")]
+            { self.system_output = probe.system_output; }
+            changed
+        });
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
                 ::platform::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
-                    *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
+                    *slot.lock() = Some(AudioDeviceProbe::read());
                 });
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
@@ -343,12 +374,9 @@ impl MainView {
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
             || stats.frames_failed != self.stats.frames_failed
-            || mics != self.mics
-            || default_mic != self.default_mic
+            || audio_devices_changed
             || running != self.running_countdowns;
         self.stats = stats;
-        self.mics = mics;
-        self.default_mic = default_mic;
         self.running_countdowns = running;
         if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.dirty = true;
@@ -1874,8 +1902,14 @@ impl Render for Shell {
                     // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
                     .child({
                         let slots = self.meter_slots.clone();
-                        let db = self.meters.read(cx).db;
+                        let mut db = self.meters.read(cx).db;
                         let audio = &main.read(cx).config.audio;
+                        if !audio.mic_enabled {
+                            db[0..2].fill(meters::FLOOR_DB);
+                        }
+                        if !audio.system_enabled {
+                            db[2..4].fill(meters::FLOOR_DB);
+                        }
                         let active = [
                             audio.mic_enabled && !audio.mic_muted,
                             audio.system_enabled && !audio.system_muted,
@@ -2138,10 +2172,15 @@ struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(target_os = "linux")]
+    images: Rc<RefCell<HashMap<Canvas, PreviewImage>>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
 }
+
+#[cfg(target_os = "linux")]
+type PreviewImage = (crate::engine::sys::PixelBuffer, std::sync::Arc<RenderImage>);
 
 /// Alto reservado sobre cada lienzo para su nombre cuando se ven los dos.
 const CANVAS_LABEL: f32 = 22.;
@@ -2329,6 +2368,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(target_os = "linux")]
+            images: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2483,6 +2524,8 @@ impl Render for PreviewView {
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
         let accent = palette::accent();
+        #[cfg(target_os = "linux")]
+        let eco_preview = m.config.video.eco_preview;
         div()
             .id("stage")
             .flex_1()
@@ -2527,39 +2570,53 @@ impl Render for PreviewView {
                     .child({
                         let canvases = canvases.clone();
                         #[cfg(target_os = "linux")]
-                        let preview_images = std::rc::Rc::new(RefCell::new(
-                            HashMap::<Canvas, (crate::engine::sys::PixelBuffer, std::sync::Arc<RenderImage>)>::new(),
-                        ));
+                        let preview_images = self.images.clone();
                         canvas(
                             move |bounds, window, _| {
                                 bounds_cell.set(Some(bounds));
                                 let rects = canvas_rects(bounds, &canvases);
                                 let scale = window.scale_factor();
                                 for ((canvas, rect), (_, size)) in rects.iter().zip(&canvases) {
-                                    let pw = (f32::from(rect.size.width) * scale) as u32;
-                                    let ph = (f32::from(rect.size.height) * scale) as u32;
-                                    engine.set_preview_size(*canvas, pw.min(size.0), ph.min(size.1));
+                                    let pw = ((f32::from(rect.size.width) * scale) as u32).min(size.0);
+                                    let ph = ((f32::from(rect.size.height) * scale) as u32).min(size.1);
+                                    #[cfg(target_os = "linux")]
+                                    let (pw, ph) = if eco_preview {
+                                        let (max_w, max_h) = if size.0 >= size.1 { (960., 540.) } else { (540., 960.) };
+                                        let scale = (max_w / pw.max(1) as f32).min(max_h / ph.max(1) as f32).min(1.);
+                                        ((pw as f32 * scale).round() as u32, (ph as f32 * scale).round() as u32)
+                                    } else {
+                                        (pw, ph)
+                                    };
+                                    engine.set_preview_size(*canvas, pw, ph);
                                 }
                                 rects
                             },
                             move |_, rects, window, cx| {
+                                #[cfg(target_os = "linux")]
+                                let mut cache = preview_images.borrow_mut();
+                                #[cfg(target_os = "linux")]
+                                cache.retain(|canvas, (_, image)| {
+                                    let visible = rects.iter().any(|(c, _)| c == canvas) && frames.iter().any(|(c, _)| c == canvas);
+                                    if !visible {
+                                        let _ = window.drop_image(image.clone());
+                                    }
+                                    visible
+                                });
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
                                         #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
                                         #[cfg(target_os = "linux")]
                                         {
-                                            let mut cache = preview_images.borrow_mut();
-                                            let current = cache.get(canvas).filter(|(cached, _)| cached == frame).map(|(_, image)| image.clone());
-                                            let image = current.or_else(|| {
-                                                let image = linux_render_image(frame)?;
-                                                if let Some((_, previous)) = cache.insert(*canvas, (frame.clone(), image.clone())) {
+                                            if let Some((_, image)) = cache.get(canvas).filter(|(cached, _)| cached == frame) {
+                                                let _ = window.paint_image(*rect, *rect, Corners::default(), image.clone(), 0, false);
+                                            } else if let Some(image) = linux_render_image(frame) {
+                                                // Subir primero permite reutilizar el atlas del frame anterior.
+                                                let previous = cache.insert(*canvas, (frame.clone(), image.clone()));
+                                                let _ = window.paint_image(*rect, *rect, Corners::default(), image, 0, false);
+                                                if let Some((_, previous)) = previous {
                                                     let _ = window.drop_image(previous);
                                                 }
-                                                Some(image)
-                                            });
-                                            if let Some(image) = image {
-                                                let _ = window.paint_image(*rect, *rect, Corners::default(), image, 0, false);
                                             }
                                         }
                                     }
@@ -2661,7 +2718,7 @@ struct Dock {
     meter_slots: MeterSlots,
     /// Señal en el micrófono y en el audio del sistema, y si el micro llega
     /// saturado, al último repintado.
-    live: (bool, bool, bool),
+    input_status: ([InputSignal; 2], bool),
     /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
@@ -2867,9 +2924,9 @@ impl Dock {
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
-                let live = (m.mic_live, m.system_live, m.mic_clipping);
-                if live != this.live {
-                    this.live = live;
+                let status = (m.input_signals(), m.mic_clipping);
+                if status != this.input_status {
+                    this.input_status = status;
                     this.notify_panel(DockPanel::Mixer, cx);
                 }
             }),
@@ -2891,7 +2948,7 @@ impl Dock {
             panels,
             meters,
             meter_slots,
-            live: (false, false, false),
+            input_status: ([InputSignal::NoData; 2], false),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -3508,6 +3565,15 @@ impl Dock {
             .find(|(_, id)| *id == current)
             .map(|(label, _)| label)
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let label = if let Some(id) = current.as_deref()
+            && !m.mics.iter().any(|device| device.id == id)
+            && let Some(device) = &m.default_mic
+        {
+            trf!("{} (respaldo)", "{} (fallback)", device.name)
+        } else {
+            label
+        };
         let weak = self.main.downgrade();
         Button::new("mixer-mic-device")
             .ghost()
@@ -3543,13 +3609,21 @@ impl Dock {
         let theme = cx.theme();
         let audio = &m.config.audio;
         let meters = self.meters.read(cx);
+        let [mic_signal, system_signal] = meters.input_signals();
+        #[cfg(target_os = "linux")]
+        let output = m.system_output.as_ref().map_or_else(
+            || tr("Salida predeterminada", "Default output").into(),
+            |name| trf!("Salida predeterminada ({name})", "Default output ({name})"),
+        );
+        #[cfg(target_os = "macos")]
+        let output = tr("Todo lo que suena en el Mac (excepto Midulive)", "Everything playing on the Mac (except Midulive)");
         let channel = |id: &'static str,
                        name: &'static str,
                        source: AnyElement,
                        enabled: bool,
                        muted: bool,
                        volume: f32,
-                       live: bool,
+                       signal: InputSignal,
                        clipping: bool,
                        slot: usize,
                        slider: &Entity<SliderState>,
@@ -3557,15 +3631,19 @@ impl Dock {
                        toggle: fn(&mut MainView),
                        enable: fn(&mut MainView)| {
             let db = if volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * volume.log10()) };
-            let state = if !enabled {
-                tr("desactivado", "disabled")
-            } else if live {
-                ""
+            let (state, state_color) = if !enabled {
+                (tr("Desactivado", "Disabled"), theme.muted_foreground)
+            } else if muted {
+                (tr("Silenciado", "Muted"), theme.muted_foreground)
             } else {
-                tr("sin señal", "no signal")
+                match signal {
+                    InputSignal::Active => (tr("Con señal", "Signal active"), palette::ok()),
+                    InputSignal::Quiet => (tr("En silencio", "Quiet"), theme.muted_foreground),
+                    InputSignal::NoData => (tr("Sin señal", "No signal"), theme.muted_foreground),
+                }
             };
             // Lo que llega recortado del dispositivo no se puede reparar aquí.
-            let clipping = enabled && live && clipping;
+            let clipping = enabled && signal != InputSignal::NoData && clipping;
             v_flex()
                 .gap_1p5()
                 .px_3()
@@ -3577,7 +3655,7 @@ impl Dock {
                             h_flex()
                                 .gap_2()
                                 .child(div().text_sm().child(name))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(state))
+                                .child(div().text_xs().text_color(state_color).child(state))
                                 .when(clipping, |el| {
                                     el.child(
                                         div()
@@ -3619,6 +3697,7 @@ impl Dock {
                             Button::new(id)
                                 .ghost()
                                 .xsmall()
+                                .disabled(!enabled)
                                 .icon(if muted { icons.1 } else { icons.0 })
                                 .when(muted, |b| b.text_color(palette::live()))
                                 .tooltip(if muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
@@ -3641,7 +3720,7 @@ impl Dock {
                 audio.mic_enabled,
                 audio.mic_muted,
                 audio.mic_volume,
-                meters.mic_live,
+                mic_signal,
                 meters.mic_clipping,
                 0,
                 &m.mic_slider,
@@ -3653,20 +3732,16 @@ impl Dock {
             .child(channel(
                 "mute-system",
                 tr("Audio del sistema", "System audio"),
-                // No hay dispositivo que elegir: se captura la mezcla de todo el Mac.
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
-                    ))
+                    .child(output)
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
                 audio.system_volume,
-                meters.system_live,
+                system_signal,
                 false,
                 2,
                 &m.system_slider,
@@ -3680,7 +3755,12 @@ impl Dock {
                     .gap_1p5()
                     .px_3()
                     .py_2()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
+                    .child(div().id("mixer-final-mix").text_xs().text_color(theme.muted_foreground)
+                        .child(tr("Mezcla final", "Final mix"))
+                        .tooltip(|window, cx| Tooltip::new(tr(
+                            "Audio combinado que se envía a la emisión y la grabación.",
+                            "Combined audio sent to the stream and recording.",
+                        )).build(window, cx)))
                     .child(self.meter(4, true, cx)),
             );
         panel("Mezclador de audio", "Audio mixer", div(), body, cx)

@@ -838,6 +838,20 @@ impl Engine {
                 }
             }
         }
+        let system_snapshot = self.inner.audio_sessions.lock().system.clone();
+        if let Some(session) = system_snapshot
+            && session.needs_restart(follow_default)
+        {
+            let mut sessions = self.inner.audio_sessions.lock();
+            if sessions.system.as_ref().is_some_and(|current| Arc::ptr_eq(current, &session)) {
+                log::info!("Reabriendo la captura de audio del sistema");
+                let old = sessions.system.take();
+                mixer.system.clear();
+                sessions.system = super::start_system_audio(mixer.system.clone());
+                drop(sessions);
+                platform::process::spawn_detached("midulive-close-capture", move || drop(old));
+            }
+        }
         let cameras: Vec<(CaptureKey, CaptureSessionHandle)> = self
             .inner
             .captures
@@ -991,6 +1005,7 @@ impl Engine {
             profile: out.profile,
             rate_control: out.rate_control,
             real_time: true,
+            #[cfg(target_os = "macos")]
             quality: None,
         };
         let sink_hub = hub.clone();
@@ -1081,6 +1096,7 @@ impl Engine {
             profile: H264Profile::High,
             rate_control: RateControl::Abr,
             real_time: false,
+            #[cfg(target_os = "macos")]
             quality: out.record_quality.vt_quality(),
         };
         let sink_hub = hub.clone();

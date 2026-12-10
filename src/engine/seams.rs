@@ -19,8 +19,8 @@ pub trait VideoFrame: Send + Sync {
     fn height(&self) -> usize;
     fn pixel_format(&self) -> u32;
     fn is_planar(&self) -> bool;
+    #[cfg(test)]
     fn is_bt601(&self) -> bool;
-    fn is_p3(&self) -> bool;
 }
 
 impl VideoFrame for platform::cv::PixelBuffer {
@@ -40,12 +40,9 @@ impl VideoFrame for platform::cv::PixelBuffer {
         self.is_planar()
     }
 
+    #[cfg(test)]
     fn is_bt601(&self) -> bool {
         self.is_bt601()
-    }
-
-    fn is_p3(&self) -> bool {
-        self.is_p3()
     }
 }
 
@@ -187,6 +184,11 @@ pub type SegmentationHandle = Box<dyn SegmentationSeam>;
 impl CaptureSession for super::devices::ScreenCapture {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn needs_restart(&self, _follow_default: bool) -> bool {
+        super::devices::ScreenCapture::needs_restart(self)
     }
 }
 

@@ -24,7 +24,6 @@ pub struct VideoEncoderConfig {
     pub profile: H264Profile,
     pub rate_control: RateControl,
     pub real_time: bool,
-    pub quality: Option<f32>,
 }
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;

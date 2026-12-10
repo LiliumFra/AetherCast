@@ -6,21 +6,48 @@
 //! El portal pide al usuario la fuente (Wayland/X11 no permiten enumerarla sin
 //! consentimiento) y entrega un node id + fd de PipeWire. Esta primera versión
 //! usa FFI directo de PipeWire/SPA (los bindings seguros publicados requieren
-//! cabeceras PipeWire más nuevas que las de Ubuntu 22.04), copia buffers SHM o
-//! MemFd/DMA-BUF mapeables a CPU y los convierte a NV12. El paso DMA-BUF→Vulkan
-//! podrá reemplazar esa copia sin cambiar la API.
+//! cabeceras PipeWire más nuevas que las de Ubuntu 22.04), copia buffers MemPtr o
+//! MemFd y los convierte a NV12 antes de devolverlos a PipeWire.
 
 use crate::cv::{BufferPool, ColorMatrix, PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer};
+use ashpd::{Error, PortalError, zbus::Connection};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
-use ashpd::desktop::PersistMode;
+use ashpd::desktop::{PersistMode, ResponseError};
 use libspa_sys::*;
 use pipewire_sys::*;
 use std::ffi::c_void;
-use std::collections::VecDeque;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::Arc;
+use std::os::fd::{IntoRawFd, OwnedFd};
+use std::sync::{Arc, Once};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub enum PortalSource {
+    Monitor(Option<u32>),
+    Window(u32),
+}
+
+impl PortalSource {
+    fn source_type(self) -> SourceType {
+        match self {
+            Self::Monitor(_) => SourceType::MONITOR,
+            Self::Window(_) => SourceType::WINDOW,
+        }
+    }
+
+    fn token_path(self) -> Option<std::path::PathBuf> {
+        let file = match self {
+            Self::Monitor(Some(id)) => format!("monitor-{id}"),
+            Self::Monitor(None) => return None,
+            Self::Window(id) => format!("window-{id}"),
+        };
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+        Some(base.join("midulive").join("portal-restore-tokens").join(file))
+    }
+}
 
 pub struct PortalCapture {
     stop: Arc<AtomicBool>,
@@ -29,16 +56,23 @@ pub struct PortalCapture {
 
 impl PortalCapture {
     /// Abre el diálogo del portal y empieza la captura en segundo plano.
-    pub fn start(cursor: bool, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Self {
+    pub fn start(
+        source: PortalSource,
+        cursor: bool,
+        fps: u32,
+        consuming: Option<Arc<AtomicBool>>,
+        on_frame: impl Fn(PixelBuffer) + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
         let thread = std::thread::Builder::new()
             .name("midulive-portal-capture".into())
             .spawn(move || {
-                if let Err(error) = run_capture(stop_thread, cursor, on_frame) {
+                if let Err(error) = run_capture(stop_thread, source, cursor, fps, consuming, on_frame) {
                     log::warn!("Captura PipeWire/portal: {error}");
                 }
             })
+            .map_err(|error| log::warn!("No se pudo iniciar el hilo de captura PipeWire: {error}"))
             .ok();
         Self { stop, thread }
     }
@@ -53,21 +87,13 @@ impl Drop for PortalCapture {
     }
 }
 
-fn portal_token_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
-    Some(base.join("midulive").join("portal-restore-token"))
-}
-
-fn load_portal_token() -> Option<String> {
-    let token = std::fs::read_to_string(portal_token_path()?).ok()?;
+fn load_portal_token(path: &std::path::Path) -> Option<String> {
+    let token = std::fs::read_to_string(path).ok()?;
     let token = token.trim();
     (!token.is_empty()).then(|| token.to_string())
 }
 
-fn save_portal_token(token: &str) {
-    let Some(path) = portal_token_path() else { return };
+fn save_portal_token(path: &std::path::Path, token: &str) {
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {
             return;
@@ -76,7 +102,7 @@ fn save_portal_token(token: &str) {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true).mode(0o600);
-    if let Ok(mut file) = options.open(&path) {
+    if let Ok(mut file) = options.open(path) {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let _ = file.write_all(token.as_bytes());
@@ -84,66 +110,79 @@ fn save_portal_token(token: &str) {
         drop(file);
         // OpenOptions::mode sólo aplica al crearlo; el token debe quedar privado
         // también si ya existía con una umask o permisos más abiertos.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
 }
 
 async fn open_portal_attempt(
-    cursor: bool,
+    proxy: &Screencast,
+    sources: SourceType,
+    cursor_mode: CursorMode,
     restore_token: Option<&str>,
     persist_mode: PersistMode,
-) -> Result<(u32, OwnedFd, Option<String>), String> {
-    let proxy = Screencast::new().await.map_err(|e| e.to_string())?;
-    let session = proxy.create_session(Default::default()).await.map_err(|e| e.to_string())?;
-    let cursor_mode = if cursor { CursorMode::EMBEDDED } else { CursorMode::HIDDEN };
-    proxy
-        .select_sources(
-            &session,
-            SelectSourcesOptions::default()
-                .set_cursor_mode(cursor_mode)
-                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-                .set_multiple(false)
-                .set_restore_token(restore_token)
-                .set_persist_mode(persist_mode),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let response = proxy
-        .start(&session, None, Default::default())
-        .await
-        .map_err(|e| e.to_string())?
-        .response()
-        .map_err(|e| e.to_string())?;
-    let stream = response.streams().first().ok_or("el portal no devolvió ninguna fuente")?.to_owned();
-    let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(|e| e.to_string())?;
-    Ok((
-        stream.pipe_wire_node_id(),
-        fd,
-        response.restore_token().map(ToOwned::to_owned),
-    ))
+) -> Result<(u32, OwnedFd, Option<String>), Error> {
+    let session = proxy.create_session(Default::default()).await?;
+    let result = async {
+        let options = SelectSourcesOptions::default().set_sources(sources).set_multiple(false);
+        let options = if proxy.version() >= 2 { options.set_cursor_mode(cursor_mode) } else { options };
+        let options = if proxy.version() >= 4 {
+            options.set_restore_token(restore_token).set_persist_mode(persist_mode)
+        } else {
+            options
+        };
+        proxy.select_sources(&session, options).await?.response()?;
+        let response = proxy.start(&session, None, Default::default()).await?.response()?;
+        let node_id = response.streams().first().ok_or(Error::NoResponse)?.pipe_wire_node_id();
+        let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
+        Ok((node_id, fd, response.restore_token().map(ToOwned::to_owned)))
+    }.await;
+    if result.is_err() {
+        let _ = session.close().await;
+    }
+    result
 }
 
-async fn open_portal(cursor: bool) -> Result<(u32, OwnedFd), String> {
+fn portal_cancelled(error: &Error) -> bool {
+    matches!(error, Error::Response(ResponseError::Cancelled) | Error::Portal(PortalError::Cancelled(_)))
+}
+
+async fn open_portal(connection: Connection, source: PortalSource, cursor: bool) -> Result<Option<(u32, OwnedFd)>, String> {
+    let proxy = Screencast::with_connection(connection).await.map_err(|error| error.to_string())?;
+    let sources = source.source_type();
+    if !proxy.available_source_types().await.map_err(|error| error.to_string())?.contains(sources) {
+        return Err(format!("el portal no admite la captura de {sources:?}"));
+    }
+    let cursor_mode = if cursor && proxy.version() >= 2
+        && proxy.available_cursor_modes().await.map_err(|error| error.to_string())?.contains(CursorMode::EMBEDDED)
+    {
+        CursorMode::EMBEDDED
+    } else {
+        CursorMode::HIDDEN
+    };
     let persistence = std::env::var("MIDULIVE_PORTAL_PERSIST")
         .map(|value| !matches!(value.as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
-    if !persistence {
-        let (node_id, fd, _) = open_portal_attempt(cursor, None, PersistMode::DoNot).await?;
-        return Ok((node_id, fd));
-    }
-    let saved = load_portal_token();
-    let persistent = open_portal_attempt(cursor, saved.as_deref(), PersistMode::ExplicitlyRevoked).await;
-    let (node_id, fd, token) = match persistent {
-        Ok(result) => result,
-        Err(error) => {
-            log::warn!("Portal persistente no disponible; se reintenta sin restauración: {error}");
-            open_portal_attempt(cursor, None, PersistMode::DoNot).await?
+    let path = if persistence && proxy.version() >= 4 { source.token_path() } else { None };
+    let mode = if path.is_some() { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot };
+    let saved = path.as_deref().and_then(load_portal_token);
+    let result = open_portal_attempt(&proxy, sources, cursor_mode, saved.as_deref(), mode).await;
+    let result = match result {
+        Err(error) if saved.is_some() && !portal_cancelled(&error) => {
+            log::info!("No se pudo restaurar la fuente del portal: {error}");
+            open_portal_attempt(&proxy, sources, cursor_mode, None, mode).await
         }
+        result => result,
     };
-    if let Some(token) = token {
-        save_portal_token(&token);
+    match result {
+        Ok((node_id, fd, token)) => {
+            if let (Some(path), Some(token)) = (path, token) {
+                save_portal_token(&path, &token);
+            }
+            Ok(Some((node_id, fd)))
+        }
+        Err(error) if portal_cancelled(&error) => Ok(None),
+        Err(error) => Err(error.to_string()),
     }
-    Ok((node_id, fd))
 }
 
 struct CaptureData {
@@ -151,10 +190,9 @@ struct CaptureData {
     format: spa_video_info_raw,
     pool: Option<BufferPool>,
     failed: bool,
-    dmabuf_checked: bool,
-    dmabuf_device: Option<wgpu::Device>,
-    dmabuf_import_failed: bool,
-    held_dmabufs: VecDeque<*mut pw_buffer>,
+    consuming: Option<Arc<AtomicBool>>,
+    next_frame: Instant,
+    interval: Duration,
     on_frame: Box<dyn Fn(PixelBuffer) + Send>,
 }
 
@@ -175,47 +213,44 @@ unsafe extern "C" fn state_changed(data: *mut c_void, _old: pw_stream_state, sta
 }
 
 unsafe extern "C" fn param_changed(data: *mut c_void, id: u32, param: *const spa_pod) {
-    if param.is_null() || id != SPA_PARAM_Format {
+    if id != SPA_PARAM_Format {
         return;
     }
     let data = &mut *(data as *mut CaptureData);
-    let mut info: spa_video_info_raw = std::mem::zeroed();
-    if spa_format_video_raw_parse(param, &mut info) >= 0 {
-        data.format = info;
-        data.pool = None;
-        log::info!("PipeWire: formato {} {}x{}", info.format, info.size.width, info.size.height);
-        // El productor (xdpw/portal) ya negocia buffers MemFd tras fijar el
-        // formato. No imponemos aquí un ParamBuffers fijo: un dataType sin
-        // Choice/Flags invalida esa negociación en PipeWire 0.3.
+    data.pool = None;
+    data.format = std::mem::zeroed();
+    if param.is_null() || spa_format_video_raw_parse(param, &mut data.format) < 0 {
+        return;
+    }
+    let info = data.format;
+    let stream = data.stream;
+    log::info!("PipeWire: formato {} {}x{}", info.format, info.size.width, info.size.height);
+    let buffers = shared_memory_buffers_pod();
+    let mut params = [buffers.as_ptr().cast::<spa_pod>()];
+    let rc = pw_stream_update_params(stream, params.as_mut_ptr(), params.len() as u32);
+    if rc < 0 {
+        log::warn!("PipeWire: no se pudo negociar buffers de memoria compartida ({rc})");
     }
 }
 
 unsafe extern "C" fn process(data: *mut c_void) {
-    const DMABUF_HOLD_FRAMES: usize = 2;
-
     let data = &mut *(data as *mut CaptureData);
-    let buffer = pw_stream_dequeue_buffer(data.stream);
+    let stream = data.stream;
+    let buffer = pw_stream_dequeue_buffer(stream);
     if buffer.is_null() {
         return;
     }
-    let mut imported_dmabuf = false;
-    if let Some(frame) = convert_buffer(data, buffer) {
-        imported_dmabuf = frame.gpu_texture().is_some();
+    let now = Instant::now();
+    if now >= data.next_frame
+        && data.consuming.as_ref().is_none_or(|active| active.load(Ordering::Relaxed))
+        && let Some(frame) = convert_buffer(data, buffer)
+    {
+        data.next_frame = (data.next_frame + data.interval).max(now);
         (data.on_frame)(frame);
     }
-    if imported_dmabuf {
-        // El compositor puede seguir muestreando la textura importada durante el
-        // render en vuelo. Retenemos dos rotaciones de buffers antes de devolver
-        // este DMA-BUF al productor; sin GPU el camino nunca entra aquí.
-        data.held_dmabufs.push_back(buffer);
-        if data.held_dmabufs.len() > DMABUF_HOLD_FRAMES {
-            if let Some(old) = data.held_dmabufs.pop_front() {
-                pw_stream_queue_buffer(data.stream, old);
-            }
-        }
-    } else {
-        pw_stream_queue_buffer(data.stream, buffer);
-    }
+    // El frame publicado ya es nuestro. Ningún puntero de PipeWire sobrevive
+    // a este callback, ni siquiera si se renegocia el formato o se cierra el nodo.
+    pw_stream_queue_buffer(stream, buffer);
 }
 
 unsafe fn loop_iterate(loop_: *mut pw_loop, timeout: i32) {
@@ -328,19 +363,22 @@ fn property_id(out: &mut Vec<u8>, key: u32, value: u32) {
     out.extend_from_slice(&id_value(value));
 }
 
-fn property_choice_longs(out: &mut Vec<u8>, key: u32, values: &[i64]) {
-    push_u32(out, key);
-    push_u32(out, 0);
-    choice_header(out, SPA_CHOICE_Enum, 8, SPA_TYPE_Long, values.len());
-    for value in values {
-        out.extend_from_slice(&value.to_ne_bytes());
-    }
-    pad_pod(out);
+fn shared_memory_buffers_pod() -> Vec<u8> {
+    let mut out = Vec::with_capacity(56);
+    pod_header(&mut out, 48, SPA_TYPE_Object);
+    push_u32(&mut out, SPA_TYPE_OBJECT_ParamBuffers);
+    push_u32(&mut out, SPA_PARAM_Buffers);
+    push_u32(&mut out, SPA_PARAM_BUFFERS_dataType);
+    push_u32(&mut out, 0);
+    choice_header(&mut out, SPA_CHOICE_Flags, 4, SPA_TYPE_Int, 1);
+    push_u32(&mut out, (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+    pad_pod(&mut out);
+    out
 }
 
 /// SPA_PARAM_EnumFormat con formato, tamaño y fps negociables. El primer valor
 /// es el preferido; PipeWire/el productor fijan uno dentro de los rangos.
-fn video_enum_format_pod(dma_buf: bool) -> Vec<u8> {
+fn video_enum_format_pod(fps: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(256);
     push_u32(&mut body, SPA_TYPE_OBJECT_Format);
     push_u32(&mut body, SPA_PARAM_EnumFormat);
@@ -364,19 +402,12 @@ fn video_enum_format_pod(dma_buf: bool) -> Vec<u8> {
             SPA_VIDEO_FORMAT_YUY2,
         ],
     );
-    if dma_buf {
-        // DRM_FORMAT_MOD_LINEAR. Es el único modificador que anunciamos hasta
-        // implementar la enumeración completa de modificadores Vulkan; si el
-        // productor no puede usarlo seguirá negociando MemFd/SHM. El valor por
-        // defecto se repite como primera alternativa porque así intersectan los Choice/Enum de SPA.
-        property_choice_longs(&mut body, SPA_FORMAT_VIDEO_modifier, &[0, 0]);
-    }
-    property_choice_rectangles(&mut body, SPA_FORMAT_VIDEO_size, (1280, 720), (1, 1), (4096, 4096));
-    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_framerate, (30, 1), (0, 1), (1000, 1));
+    property_choice_rectangles(&mut body, SPA_FORMAT_VIDEO_size, (1280, 720), (1, 1), (8192, 8192));
+    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_framerate, (fps, 1), (0, 1), (1000, 1));
     // xdg-desktop-portal-wlr exige maxFramerate durante la intersección de
     // formatos. En salidas anidadas puede anunciar 0/1 (refresh desconocido),
     // así que el rango empieza explícitamente en cero.
-    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_maxFramerate, (30, 1), (0, 1), (1000, 1));
+    property_choice_fractions(&mut body, SPA_FORMAT_VIDEO_maxFramerate, (fps, 1), (0, 1), (1000, 1));
 
     let mut out = Vec::with_capacity(body.len() + 8);
     pod_header(&mut out, body.len() as u32, SPA_TYPE_Object);
@@ -385,24 +416,62 @@ fn video_enum_format_pod(dma_buf: bool) -> Vec<u8> {
     out
 }
 
-fn run_capture(stop: Arc<AtomicBool>, cursor: bool, on_frame: impl Fn(PixelBuffer) + Send + 'static) -> Result<(), String> {
+fn run_capture(
+    stop: Arc<AtomicBool>,
+    source: PortalSource,
+    cursor: bool,
+    fps: u32,
+    consuming: Option<Arc<AtomicBool>>,
+    on_frame: impl Fn(PixelBuffer) + Send + 'static,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let (node_id, fd) = runtime.block_on(open_portal(cursor))?;
-    drop(runtime);
+    // La conexión es dueña de la sesión del portal y debe vivir mientras
+    // PipeWire usa el nodo. Cerrarla también descarta un selector pendiente.
+    let connection = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), Connection::session()).await
+    }).map_err(|_| "tiempo de espera agotado al conectar con D-Bus")?.map_err(|error| error.to_string())?;
+    let result = runtime.block_on(async {
+        let request = open_portal(connection.clone(), source, cursor);
+        tokio::pin!(request);
+        while !stop.load(Ordering::Acquire) {
+            if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), &mut request).await {
+                return result;
+            }
+        }
+        Ok(None)
+    });
+    let result = match result {
+        Ok(Some((node_id, fd))) => capture_frames(node_id, fd, stop, fps, consuming, on_frame),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let _ = runtime.block_on(connection.close());
+    result
+}
+
+fn capture_frames(
+    node_id: u32,
+    fd: OwnedFd,
+    stop: Arc<AtomicBool>,
+    fps: u32,
+    consuming: Option<Arc<AtomicBool>>,
+    on_frame: impl Fn(PixelBuffer) + Send + 'static,
+) -> Result<(), String> {
+    static PIPEWIRE_INIT: Once = Once::new();
+    // SAFETY: el proceso inicializa PipeWire una sola vez. No se pasan argumentos.
+    PIPEWIRE_INIT.call_once(|| unsafe { pw_init(std::ptr::null_mut(), std::ptr::null_mut()) });
     log::info!("Portal PipeWire: fuente node {node_id}");
 
-    // SAFETY: PipeWire se inicializa una vez por captura con argumentos nulos
-    // válidos; el mainloop creado se destruye antes de salir por todos los caminos.
+    // SAFETY: PipeWire ya está inicializado; se destruye el bucle antes de salir.
     unsafe {
-        pw_init(std::ptr::null_mut(), std::ptr::null_mut());
         let mainloop = pw_main_loop_new(std::ptr::null());
         if mainloop.is_null() {
             return Err("no se pudo crear pw_main_loop".into());
         }
-        let result = run_pipewire_loop(mainloop, node_id, fd, stop, on_frame);
+        let result = run_pipewire_loop(mainloop, node_id, fd, stop, fps.max(1), consuming, on_frame);
         pw_main_loop_destroy(mainloop);
         result
     }
@@ -413,6 +482,8 @@ unsafe fn run_pipewire_loop(
     node_id: u32,
     fd: OwnedFd,
     stop: Arc<AtomicBool>,
+    fps: u32,
+    consuming: Option<Arc<AtomicBool>>,
     on_frame: impl Fn(PixelBuffer) + Send + 'static,
 ) -> Result<(), String> {
     let pw_loop = pw_main_loop_get_loop(mainloop);
@@ -437,10 +508,9 @@ unsafe fn run_pipewire_loop(
         format: std::mem::zeroed(),
         pool: None,
         failed: false,
-        dmabuf_checked: false,
-        dmabuf_device: None,
-        dmabuf_import_failed: false,
-        held_dmabufs: VecDeque::new(),
+        consuming,
+        next_frame: Instant::now(),
+        interval: Duration::from_secs(1) / fps,
         on_frame: Box::new(on_frame),
     });
     let data_ptr = data.as_mut() as *mut CaptureData as *mut c_void;
@@ -452,8 +522,8 @@ unsafe fn run_pipewire_loop(
     events.process = Some(process);
     pw_stream_add_listener(stream, &mut hook, &events, data_ptr);
 
-    let enum_format = video_enum_format_pod(crate::vulkan_shared::dma_buf_supported());
-    let mut params = [enum_format.as_ptr() as *const spa_pod];
+    let format = video_enum_format_pod(fps);
+    let mut params = [format.as_ptr().cast::<spa_pod>()];
     let rc = pw_stream_connect(
         stream,
         SPA_DIRECTION_INPUT,
@@ -472,9 +542,6 @@ unsafe fn run_pipewire_loop(
     while !stop.load(Ordering::Acquire) && !data.failed {
         loop_iterate(pw_loop, 100);
     }
-    while let Some(buffer) = data.held_dmabufs.pop_front() {
-        pw_stream_queue_buffer(stream, buffer);
-    }
     pw_stream_disconnect(stream);
     pw_stream_destroy(stream);
     pw_core_disconnect(core);
@@ -492,7 +559,7 @@ struct DataMapping {
 impl DataMapping {
     fn as_slice(&self) -> &[u8] {
         // SAFETY: el constructor valida que `len` bytes son legibles. En MemPtr el
-        // buffer PipeWire sigue desencolado durante la conversión; en MemFd/DmaBuf
+        // buffer PipeWire sigue desencolado durante la conversión; en MemFd
         // el mmap vive en el guardián hasta terminar la lectura.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
@@ -513,30 +580,17 @@ unsafe fn map_data(data: *mut spa_data) -> Option<(DataMapping, i32)> {
     }
     let chunk = &*(*data).chunk;
     let (offset, size, stride) = (chunk.offset as usize, chunk.size as usize, chunk.stride);
-    if size == 0 {
+    if size == 0 || offset.checked_add(size)? > (*data).maxsize as usize {
         return None;
     }
-    match (*data).type_ {
-        SPA_DATA_MemPtr => {
-            if (*data).data.is_null() {
-                return None;
-            }
-            let maxsize = (*data).maxsize as usize;
-            let end = offset.checked_add(size)?;
-            if end > maxsize {
-                return None;
-            }
-            let base = (*data).data as *const u8;
-            Some((
-                DataMapping {
-                    ptr: base.add(offset),
-                    len: size,
-                    mmap: None,
-                },
-                stride,
-            ))
-        }
-        SPA_DATA_MemFd | SPA_DATA_DmaBuf => {
+    let kind = (*data).type_;
+    let base = (*data).data.cast::<u8>();
+    if matches!(kind, SPA_DATA_MemPtr | SPA_DATA_MemFd) && !base.is_null() {
+        // PW_STREAM_FLAG_MAP_BUFFERS ya mapea los MemFd normales.
+        return Some((DataMapping { ptr: base.add(offset), len: size, mmap: None }, stride));
+    }
+    match kind {
+        SPA_DATA_MemFd => {
             let fd = (*data).fd as i32;
             if fd < 0 {
                 return None;
@@ -584,94 +638,12 @@ unsafe fn copy_data(data: *mut spa_data) -> Option<(Vec<u8>, i32)> {
 }
 
 
-fn duplicate_fd(fd: i32) -> Option<OwnedFd> {
-    // SAFETY: fcntl sólo duplica el descriptor. Comprobamos el resultado antes de
-    // envolverlo en OwnedFd, que ahora posee exactamente esa copia.
-    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if duplicated < 0 {
-        return None;
-    }
-    // SAFETY: `duplicated` es un fd nuevo y válido cuya propiedad transferimos.
-    Some(unsafe { OwnedFd::from_raw_fd(duplicated) })
-}
-
-fn dmabuf_device(data: &mut CaptureData) -> Option<wgpu::Device> {
-    if data.dmabuf_import_failed {
-        return None;
-    }
-    if !data.dmabuf_checked {
-        data.dmabuf_checked = true;
-        data.dmabuf_device = crate::vulkan_shared::shared()
-            .ok()
-            .filter(|shared| {
-                shared
-                    .device
-                    .features()
-                    .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-            })
-            .map(|shared| shared.device.clone());
-    }
-    data.dmabuf_device.clone()
-}
-
-unsafe fn import_dmabuf_frame(
-    user_data: &mut CaptureData,
-    spa_buffer: &spa_buffer,
-    width: u32,
-    height: u32,
-    format: spa_video_format,
-) -> Option<PixelBuffer> {
-    if user_data.dmabuf_import_failed || spa_buffer.n_datas != 1 || spa_buffer.datas.is_null() {
-        return None;
-    }
-    let packed = match format {
-        SPA_VIDEO_FORMAT_BGRx | SPA_VIDEO_FORMAT_BGRA => crate::dmabuf::DmaBufPackedFormat::Bgra,
-        SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA => crate::dmabuf::DmaBufPackedFormat::Rgba,
-        _ => return None,
-    };
-    // SAFETY: el buffer PipeWire está desencolado y `n_datas == 1`; leemos sólo
-    // la metadata del primer plano mientras sigue bajo control del stream.
-    let data = unsafe { &*spa_buffer.datas };
-    if data.type_ != SPA_DATA_DmaBuf || data.fd < 0 || data.chunk.is_null() {
-        return None;
-    }
-    // SAFETY: `chunk` no es nulo y pertenece a esta metadata PipeWire.
-    let chunk = unsafe { &*data.chunk };
-    if chunk.stride <= 0 || chunk.size == 0 {
-        return None;
-    }
-    let device = dmabuf_device(user_data)?;
-    let fd = duplicate_fd(data.fd as i32)?;
-    let offset = data.mapoffset as u64 + chunk.offset as u64;
-    match crate::dmabuf::import_packed_texture(
-        &device,
-        fd,
-        width,
-        height,
-        packed,
-        user_data.format.modifier as u64,
-        chunk.stride as u64,
-        offset,
-    ) {
-        Ok(texture) => {
-            let frame = PixelBuffer::from_gpu_bgra_texture(width, height, ColorMatrix::Bt601, texture)?;
-            log::info!("PipeWire: DMA-BUF importado en Vulkan sin copia CPU");
-            Some(frame)
-        }
-        Err(error) => {
-            user_data.dmabuf_import_failed = true;
-            log::warn!("PipeWire: DMA-BUF Vulkan no disponible, se usa copia CPU: {error}");
-            None
-        }
-    }
-}
-
 unsafe fn convert_buffer(user_data: &mut CaptureData, buffer: *mut pw_buffer) -> Option<PixelBuffer> {
     if buffer.is_null() || (*buffer).buffer.is_null() {
         return None;
     }
     let (width, height) = (user_data.format.size.width, user_data.format.size.height);
-    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+    if width == 0 || height == 0 {
         return None;
     }
     let format = user_data.format.format;
@@ -679,8 +651,11 @@ unsafe fn convert_buffer(user_data: &mut CaptureData, buffer: *mut pw_buffer) ->
     if spa_buffer.n_datas == 0 || spa_buffer.datas.is_null() {
         return None;
     }
-    if let Some(frame) = import_dmabuf_frame(user_data, spa_buffer, width, height, format) {
-        return Some(frame);
+    // Las ventanas pueden tener dimensiones impares. BGRA no requiere el
+    // alineamiento a bloques 2×2 de NV12.
+    if width % 2 != 0 || height % 2 != 0 || format == SPA_VIDEO_FORMAT_RGB {
+        let (mapping, stride) = map_data(spa_buffer.datas)?;
+        return copy_packed_bgra(mapping.as_slice(), stride, width, height, format);
     }
     if user_data.pool.is_none() {
         user_data.pool = BufferPool::new(width, height, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601);
@@ -708,6 +683,29 @@ unsafe fn convert_buffer(user_data: &mut CaptureData, buffer: *mut pw_buffer) ->
         }
         _ => None,
     }
+}
+
+fn copy_packed_bgra(src: &[u8], stride: i32, width: u32, height: u32, format: u32) -> Option<PixelBuffer> {
+    let (channels, blue_first) = match format {
+        SPA_VIDEO_FORMAT_BGRx | SPA_VIDEO_FORMAT_BGRA => (4, true),
+        SPA_VIDEO_FORMAT_RGBx | SPA_VIDEO_FORMAT_RGBA => (4, false),
+        SPA_VIDEO_FORMAT_RGB => (3, false),
+        _ => return None,
+    };
+    let row_bytes = (width as usize).checked_mul(channels)?;
+    let stride = if stride == 0 { row_bytes } else { usize::try_from(stride).ok()? };
+    if stride < row_bytes || src.len() < stride.checked_mul(height as usize - 1)?.checked_add(row_bytes)? {
+        return None;
+    }
+    let bgra_stride = (width as usize).checked_mul(4)?;
+    let mut bgra = Vec::with_capacity(bgra_stride.checked_mul(height as usize)?);
+    for row in src.chunks(stride).take(height as usize) {
+        for pixel in row[..row_bytes].chunks_exact(channels) {
+            let (blue, red) = if blue_first { (pixel[0], pixel[2]) } else { (pixel[2], pixel[0]) };
+            bgra.extend_from_slice(&[blue, pixel[1], red, 255]);
+        }
+    }
+    PixelBuffer::from_bgra_plane(width, height, ColorMatrix::Bt709, bgra, bgra_stride)
 }
 
 fn write_rows(dst: &mut [u8], dst_stride: usize, src: &[u8], src_stride: usize, bytes: usize, rows: usize) {
@@ -864,7 +862,7 @@ mod tests {
 
     #[test]
     fn enum_format_pod_is_aligned_and_has_object_header() {
-        let pod = video_enum_format_pod(false);
+        let pod = video_enum_format_pod(30);
         assert_eq!(pod.len() % 8, 0);
         assert_eq!(u32::from_ne_bytes(pod[0..4].try_into().unwrap()) as usize + 8, pod.len());
         assert_eq!(u32::from_ne_bytes(pod[4..8].try_into().unwrap()), SPA_TYPE_Object);
@@ -873,13 +871,14 @@ mod tests {
     }
 
     #[test]
-    fn dmabuf_enum_format_adds_linear_modifier() {
-        let without = video_enum_format_pod(false);
-        let with = video_enum_format_pod(true);
-        assert!(with.len() > without.len());
-        assert_eq!(with.len() % 8, 0);
-        let key = SPA_FORMAT_VIDEO_modifier.to_ne_bytes();
-        assert!(with.windows(key.len()).any(|window| window == key));
+    fn negotiates_shared_memory_without_dma_buf() {
+        let pod = shared_memory_buffers_pod();
+        let read = |offset: usize| u32::from_ne_bytes(pod[offset..offset + 4].try_into().unwrap());
+        assert_eq!(pod.len(), 56);
+        assert_eq!(read(8), SPA_TYPE_OBJECT_ParamBuffers);
+        assert_eq!(read(16), SPA_PARAM_BUFFERS_dataType);
+        assert_eq!(read(32), SPA_CHOICE_Flags);
+        assert_eq!(read(48), (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
     }
 
     #[test]
@@ -894,5 +893,16 @@ mod tests {
         assert!((81..=83).contains(&y.row(0, 2)[0]));
         assert!((89..=91).contains(&uv.row(0, 2)[0]));
         assert!((239..=241).contains(&uv.row(0, 2)[1]));
+    }
+
+    #[test]
+    fn packed_rgb_capture_preserves_odd_window_dimensions_and_stride() {
+        let src = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9];
+        let frame = copy_packed_bgra(&src, 4, 1, 3, SPA_VIDEO_FORMAT_RGB).unwrap();
+        assert_eq!((frame.width(), frame.height()), (1, 3));
+        let lock = frame.lock_read().unwrap();
+        let plane = lock.plane(0).unwrap();
+        assert_eq!(plane.row(0, 4), [3, 2, 1, 255]);
+        assert_eq!(plane.row(2, 4), [9, 8, 7, 255]);
     }
 }

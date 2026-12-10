@@ -290,6 +290,7 @@ impl Engine {
                 profile: t.profile,
                 rate_control: RateControl::Cbr,
                 real_time: true,
+                #[cfg(target_os = "macos")]
                 quality: None,
             };
             let sink_hub = hub.clone();

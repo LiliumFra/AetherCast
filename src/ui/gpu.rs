@@ -150,6 +150,7 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
             .when_some(level, |el, level| el.child(dot(level, cx)))
     };
     let (composition, composition_level) = match &s.gpu.renderer {
+        #[cfg(target_os = "macos")]
         Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
         Renderer::Vulkan { name } => (format!("Vulkan · {name}"), Level::Ok),
         Renderer::Cpu => (tr("CPU", "CPU").into(), Level::Warn),
@@ -183,6 +184,7 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
     };
     let thermal = match s.gpu.thermal {
         Thermal::Nominal => ("Normal", Level::Ok),
+        #[cfg(target_os = "macos")]
         Thermal::Fair => (tr("Algo elevada", "Slightly elevated"), Level::Ok),
         Thermal::Serious => (tr("Alta: macOS reduce el rendimiento", "High: macOS reduces performance"), Level::Warn),
         Thermal::Critical => (tr("Crítica: macOS reduce mucho el rendimiento", "Critical: macOS greatly reduces performance"), Level::Bad),
