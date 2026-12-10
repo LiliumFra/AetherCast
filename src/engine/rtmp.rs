@@ -579,14 +579,14 @@ impl RtmpClient {
     fn read_messages_blocking(&mut self) -> Result<Vec<Message>> {
         let mut buf = [0u8; 4096];
         let n = match self.io.read(&mut buf) {
-            Ok(0) => bail!("{}", tr("El servidor cerró la conexión", "The server closed the connection")),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof,tr("El servidor cerró la conexión", "The server closed the connection")).into()),
             Ok(n) => n,
             // Mensajes claros para los dos casos habituales de clave o servidor incorrectos.
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                bail!("{}", tr("El servidor cerró la conexión", "The server closed the connection"))
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof,tr("El servidor cerró la conexión", "The server closed the connection")).into())
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                bail!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time"))
+                return Err(io::Error::new(io::ErrorKind::TimedOut,tr("El servidor no respondió a tiempo", "The server did not respond in time")).into())
             }
             Err(e) => return Err(e.into()),
         };
@@ -648,7 +648,7 @@ impl RtmpClient {
         let deadline = std::time::Instant::now() + IO_TIMEOUT * 2;
         loop {
             if std::time::Instant::now() >= deadline {
-                bail!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time"));
+                return Err(io::Error::new(io::ErrorKind::TimedOut,tr("El servidor no respondió a tiempo", "The server did not respond in time")).into());
             }
             let mut found = None;
             for msg in self.read_messages_blocking()? {
@@ -679,7 +679,7 @@ impl RtmpClient {
         for _ in 0..CONTROL_READS_PER_POLL {
             match self.io.read(&mut buf) {
                 Ok(0) => {
-                    result = Err(anyhow!("{}", tr("El servidor cerró la conexión", "The server closed the connection")));
+                    result = Err(io::Error::new(io::ErrorKind::UnexpectedEof,tr("El servidor cerró la conexión", "The server closed the connection")).into());
                     break;
                 }
                 Ok(n) => {
@@ -695,7 +695,7 @@ impl RtmpClient {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    result = Err(anyhow!("{}", tr("El servidor cerró la conexión", "The server closed the connection")));
+                    result = Err(io::Error::new(io::ErrorKind::UnexpectedEof,tr("El servidor cerró la conexión", "The server closed the connection")).into());
                     break;
                 }
                 Err(e) => {
