@@ -68,7 +68,7 @@ AetherCast is distributed under [GPL-3.0-only](LICENSE), subject to the preserve
 
 ### Experimental Windows UI integration
 
-On this integration branch, an independent GPUI studio preview and native text/image overlays are available in source. They have not been compiled or validated yet. The preview also supports an explicitly selected monitor recording (video only, ten seconds maximum, Stop and save). To build and launch it on Windows:
+On this integration branch, an independent GPUI studio preview and native text/image overlays are available in source. They have not been compiled or validated yet. The preview supports explicitly selected monitor recording with optional multi-endpoint WASAPI audio, 10/30/60-second presets, 24/30/60 fps, bitrate selection and Stop and save. Audio is off by default. To build and launch it on Windows:
 
 ```powershell
 cargo run --locked -p aethercast-windows-platform --features studio-ui --example studio_ui
