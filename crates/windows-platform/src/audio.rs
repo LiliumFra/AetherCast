@@ -49,6 +49,38 @@ pub struct AudioEndpoint {
     pub kind: CaptureKind,
 }
 
+/// UI metadata is separate from the stable capture descriptor.
+#[derive(Debug,Clone)]
+pub struct NamedEndpoint{pub endpoint:AudioEndpoint,pub name:String}
+pub fn named_endpoints()->Result<Vec<NamedEndpoint>>{
+    let _apartment=Apartment::enter()?;
+    let enumerator=enumerator()?;
+    endpoints()?.into_iter().map(|endpoint|{
+        let wide:Vec<u16>=endpoint.id.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: current endpoint ID is terminated and lives through the call.
+        let name=unsafe{enumerator.GetDevice(PCWSTR(wide.as_ptr()))}.and_then(|device|friendly_name(&device))
+            .unwrap_or_else(|_|format!("{:?} ({})",endpoint.kind,endpoint.id));
+        Ok(NamedEndpoint{endpoint,name})
+    }).collect()
+}
+fn friendly_name(device:&IMMDevice)->Result<String>{
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::{STGM_READ,StructuredStorage::{PropVariantClear,PropVariantToStringAlloc}};
+    // SAFETY: read-only store, valid property key. Clear the owned PROPVARIANT
+    // even if the conversion fails; the returned string is task-allocated.
+    unsafe{
+        let store=device.OpenPropertyStore(STGM_READ)?;
+        let mut value=store.GetValue(&PKEY_Device_FriendlyName)?;
+        let result=PropVariantToStringAlloc(&value);
+        let cleared=PropVariantClear(&mut value);
+        let ptr=result?;
+        let _allocation=TaskMem(ptr.0.cast());
+        cleared?;
+        if ptr.is_null(){return Err(Error::from_hresult(E_POINTER))}
+        ptr.to_string().map_err(|_|Error::from_hresult(E_INVALIDARG))
+    }
+}
+
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     // SAFETY: caller holds an apartment guard; standard in-process COM class, no aggregation.
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
