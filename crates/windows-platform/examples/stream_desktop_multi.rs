@@ -2,7 +2,7 @@
 //! Explicit multi-endpoint desktop streaming to a local RTMP server only.
 #[cfg(windows)]
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    use aethercast_windows_platform::{audio::endpoints,graphics::{displays,DesktopCapture},live_mix::LiveMixer,reconnect::{ConnectionState,ReconnectingPublisher,RetryPolicy},recording::{AudioSettings,VideoSettings}};
+    use midulive_windows_platform::{audio::endpoints,graphics::{displays,DesktopCapture},live_mix::LiveMixer,reconnect::{ConnectionState,ReconnectingPublisher,RetryPolicy},recording::{AudioSettings,VideoSettings}};
     use std::time::{Duration,Instant};
     let args:Vec<_>=std::env::args().skip(1).collect();
     let monitors=displays()?;let endpoints=endpoints()?;
@@ -31,7 +31,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let video=VideoSettings{width,height,fps:30,bitrate:6_000_000,allow_hardware:false};
     let audio=AudioSettings{sample_rate:48_000,channels:2,bytes_per_second:16_000};
     let mut mixer=LiveMixer::open(&selected,100)?;
-    let mut publisher=ReconnectingPublisher::new(&format!("rtmp://127.0.0.1:{port}/live"),"aethercast-multi",video,Some(audio),RetryPolicy::default())?;
+    let mut publisher=ReconnectingPublisher::new(&format!("rtmp://127.0.0.1:{port}/live"),"midulive-multi",video,Some(audio),RetryPolicy::default())?;
     let end=Instant::now()+Duration::from_secs(u64::from(seconds));
     let mut next_tick=Instant::now();
     let mut submitted=0u64;
