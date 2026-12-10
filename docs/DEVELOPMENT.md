@@ -1,6 +1,6 @@
 # AetherCast development
 
-> The macOS instructions below describe the inherited implementation, not a branded AetherCast release. Windows desktop support is under development. See the [port status and backlog](https://github.com/LiliumFra/AetherCast/blob/port/windows-foundation/docs/WINDOWS_PORT.md).
+> The macOS instructions below describe the inherited implementation, not a branded AetherCast release. Windows desktop support is under development. See the [port status and backlog](WINDOWS_PORT.md).
 
 ## Getting started
 
@@ -8,15 +8,14 @@
 git clone https://github.com/LiliumFra/AetherCast.git
 cd AetherCast
 git remote add upstream https://github.com/midudev/midulive.git
-git switch port/windows-foundation
 cargo test --locked -p aethercast-portable-core
 ```
 
 The portable suite tests production protocol, localization and timing code without the Apple media frameworks. The full inherited app requires macOS 14 or later and stable Rust.
 
 ```sh
-cargo run --release          # run
-cargo test                   # tests, including UI tests in a headless window (run them in debug)
+cargo run --release -p midulive  # inherited macOS app
+cargo test --locked -p midulive # macOS regression tests, including headless UI tests
 ./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
 ./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
 ./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
@@ -123,10 +122,12 @@ src/
   youtube/             OAuth (PKCE, local port), Data API, chat polling
   ui/                  GPUI interface
 vendor/gpui-pre/       GPUI 0.3.12 with performance patches (see its MIDULIVE.md)
-crates/platform/       safe wrappers over macOS frameworks: all `unsafe` FFI lives here
+crates/platform/       safe wrappers over macOS frameworks
+crates/portable-core/  shared-source portable protocol and timing tests
+crates/windows-platform/ experimental Windows DXGI/D3D11 resource boundary
 ```
 
-The app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (C calls, Objective-C methods `objc2` doesn't cover yet, delegates, `CVPixelBuffer` memory) lives in `crates/platform`, with a `SAFETY` comment on every block (`cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`).
+The inherited app crate has no `unsafe` code: `src/main.rs` declares `#![forbid(unsafe_code)]`. Everything that needs it (C calls, Objective-C methods `objc2` doesn't cover yet, delegates, `CVPixelBuffer` memory) lives in `crates/platform` for the inherited macOS implementation, with a `SAFETY` comment on every block (`cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`).
 
 ## Translations
 
