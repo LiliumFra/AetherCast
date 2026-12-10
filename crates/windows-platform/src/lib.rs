@@ -18,6 +18,7 @@ pub mod live_mix;
 pub mod reconnect;
 pub mod graphics;
 pub mod recording;
+pub mod studio_record;
 pub mod encoder;
 pub mod stream;
 #[path = "../../../src/avc.rs"]
