@@ -13,7 +13,7 @@ AetherCast is an independent, native Rust streaming and audiovisual production p
 
 | Platform | Current status |
 | --- | --- |
-| Windows 10/11 x64 | Native application port in development; initial portable protocol tests passed on Windows Server; native graphics tests pending |
+| Windows 10/11 x64 | Native application port in development; portable protocol and native graphics tests passed on Windows Server; interactive capture unverified |
 | macOS 14+ (Apple Silicon) | Upstream source retained; fork regression testing pending |
 | Linux | Initial portable protocol tests passed; desktop application planned |
 | Windows ARM64 | Future target |
@@ -48,7 +48,7 @@ cargo test --locked -p aethercast-windows-platform
 cargo run --locked -p aethercast-windows-platform --example gpu_probe
 ```
 
-This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not the streaming application. The native graphics crate is experimental and its integration CI is pending.
+This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not the streaming application. The graphics foundation passed CI; interactive monitor capture and the new audio backend remain experimental. See the [port guide](docs/WINDOWS_PORT.md) for opt-in desktop and audio diagnostics.
 
 ## Contributing
 
