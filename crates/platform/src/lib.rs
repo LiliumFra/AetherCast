@@ -51,6 +51,8 @@ pub mod web;
 #[path = "aac_linux.rs"]
 pub mod aac;
 #[cfg(target_os = "linux")]
+mod annexb;
+#[cfg(target_os = "linux")]
 #[path = "cg_linux.rs"]
 pub mod cg;
 #[cfg(target_os = "linux")]
@@ -63,28 +65,32 @@ pub mod cv;
 #[path = "h264_linux.rs"]
 pub mod h264;
 #[cfg(target_os = "linux")]
-pub mod nvenc;
-#[cfg(target_os = "linux")]
 #[path = "input_linux.rs"]
 pub mod input;
 #[cfg(target_os = "linux")]
 #[path = "iokit_linux.rs"]
 pub mod iokit;
 #[cfg(target_os = "linux")]
-pub mod pipewire;
-#[cfg(target_os = "linux")]
 pub mod mic;
 #[cfg(target_os = "linux")]
-pub mod v4l2;
+pub mod nvenc;
 #[cfg(target_os = "linux")]
-pub mod x11;
+pub mod pipewire;
+#[cfg(target_os = "linux")]
+#[path = "process_linux.rs"]
+pub mod process;
+#[cfg(target_os = "linux")]
+pub mod v4l2;
 #[cfg(target_os = "linux")]
 pub mod vulkan;
 #[cfg(target_os = "linux")]
 pub mod vulkan_compositor;
 #[cfg(target_os = "linux")]
-#[path = "process_linux.rs"]
-pub mod process;
+pub mod vulkan_shared;
+#[cfg(target_os = "linux")]
+pub mod vulkan_video;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 /// Ejecuta una función en el contexto de autorelease del sistema operativo.
 /// En Linux no existe autoreleasepool: es una llamada directa.

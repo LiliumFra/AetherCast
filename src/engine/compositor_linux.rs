@@ -7,11 +7,11 @@
 //! copias sin cambiar el engine.
 
 use super::sys::{
-    BufferPool, ColorMatrix, PixelBuffer, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE,
-    PIXEL_FORMAT_NV12_VIDEO_RANGE,
+    BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE,
+    PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer,
 };
 use crate::config::{
-    contain, ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert,
+    ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain,
 };
 use std::collections::HashMap;
 
@@ -125,6 +125,7 @@ pub struct Compositor {
     twitch_layers: Vec<Layer>,
     twitch_preview_only: bool,
     vulkan_failed: bool,
+    zero_copy_output: bool,
 }
 
 impl Compositor {
@@ -143,6 +144,7 @@ impl Compositor {
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
             vulkan_failed: false,
+            zero_copy_output: false,
         }
     }
 
@@ -377,16 +379,14 @@ impl Compositor {
             let (sx, sy, sw, sh) = if person.is_some() {
                 (x, y + dy, w, h)
             } else {
-                (x - blur * 1.5, y - blur * 1.5 + dy, w + blur * 3.0, h + blur * 3.0)
+                (
+                    x - blur * 1.5,
+                    y - blur * 1.5 + dy,
+                    w + blur * 3.0,
+                    h + blur * 3.0,
+                )
             };
-            let mut shadow = layer(
-                LayerContent::Color(0),
-                sx,
-                sy,
-                sw,
-                sh,
-                source.opacity,
-            );
+            let mut shadow = layer(LayerContent::Color(0), sx, sy, sw, sh, source.opacity);
             shadow.region = region;
             shadow.fx = LayerFx {
                 person: person.clone(),
@@ -473,8 +473,16 @@ impl Compositor {
         self.alert.is_some()
     }
 
+
+    /// La salida zero-copy sólo es correcta cuando el codificador que recibirá
+    /// este lienzo es Vulkan Video. El engine la activa por lienzo antes de
+    /// componer; NVENC/OpenH264 siguen necesitando el readback CPU.
+    pub fn set_zero_copy_output(&mut self, enabled: bool) {
+        self.zero_copy_output = enabled;
+    }
+
     pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
-        self.render_frame(layers, target, None)
+        self.render_frame_inner(layers, target, None, false)
             .map(|(frame, _)| frame)
     }
 
@@ -484,12 +492,28 @@ impl Compositor {
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+        self.render_frame_inner(layers, target, preview_size, true)
+    }
+
+    fn render_frame_inner(
+        &mut self,
+        layers: &[Layer],
+        target: Target,
+        preview_size: Option<(u32, u32)>,
+        allow_gpu_output: bool,
+    ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
         let (w, h) = self.target_size(target)?;
-        let output = self.render_layers(layers, w, h, target)?;
+        let gpu_output = allow_gpu_output
+            && self.zero_copy_output
+            && matches!(target, Target::Program)
+            && platform::vulkan_shared::shared()
+                .ok()
+                .is_some_and(|shared| shared.video_capable());
+        let output = self.render_layers(layers, w, h, target, gpu_output)?;
         let scaled = if matches!(target, Target::Program) {
             preview_size.and_then(|(pw, ph)| {
                 let preview_layer = self.full_layer(output.clone(), 1.0);
-                self.render_layers(&[preview_layer], pw, ph, Target::Preview(pw, ph))
+                self.render_layers(&[preview_layer], pw, ph, Target::Preview(pw, ph), false)
             })
         } else {
             None
@@ -579,7 +603,7 @@ impl Compositor {
             region: FULL_REGION,
             fx: LayerFx::default(),
         };
-        self.render_layers(&[preview], w, h, Target::Preview(w, h))
+        self.render_layers(&[preview], w, h, Target::Preview(w, h), false)
     }
 
     fn render_layers(
@@ -588,11 +612,12 @@ impl Compositor {
         width: u32,
         height: u32,
         target: Target,
+        gpu_output: bool,
     ) -> Option<PixelBuffer> {
         if !self.vulkan_failed
             && let Some(vulkan) = &self.resources.vulkan
         {
-            match render_layers_vulkan(vulkan, layers, width, height, target) {
+            match render_layers_vulkan(vulkan, layers, width, height, target, gpu_output) {
                 Ok(frame) => return Some(frame),
                 Err(VulkanRenderError::Unsupported) => {
                     log::debug!("Una capa no tiene representación Vulkan; frame por CPU");
@@ -617,6 +642,9 @@ impl Compositor {
 
 enum PreparedContent {
     Color(u32),
+    GpuBgra {
+        texture: wgpu::Texture,
+    },
     Bgra {
         data: Vec<u8>,
         width: u32,
@@ -640,6 +668,7 @@ impl PreparedContent {
         use platform::vulkan_compositor::{BgraPlane, Nv12Planes, VulkanLayerContent};
         match self {
             Self::Color(rgb) => VulkanLayerContent::Color(*rgb),
+            Self::GpuBgra { texture } => VulkanLayerContent::BgraTexture(texture.clone()),
             Self::Bgra {
                 data,
                 width,
@@ -701,6 +730,10 @@ fn align_copy_plane_rows(
 fn prepare_content(content: &LayerContent) -> Option<PreparedContent> {
     match content {
         LayerContent::Color(rgb) => Some(PreparedContent::Color(*rgb)),
+        LayerContent::Frame(frame) if frame.gpu_texture().is_some() => frame
+            .gpu_texture()
+            .cloned()
+            .map(|texture| PreparedContent::GpuBgra { texture }),
         LayerContent::Frame(frame) if frame.pixel_format() == PIXEL_FORMAT_32BGRA => {
             let lock = frame.lock_read()?;
             let plane = lock.plane(0)?;
@@ -787,6 +820,7 @@ fn render_layers_vulkan(
     width: u32,
     height: u32,
     target: Target,
+    gpu_output: bool,
 ) -> Result<PixelBuffer, VulkanRenderError> {
     use platform::vulkan_compositor::VulkanLayer;
     // Si una capa no puede subirse a GPU, no la omitimos silenciosamente:
@@ -813,13 +847,16 @@ fn render_layers_vulkan(
             h: layer.h,
             opacity: layer.opacity,
             region: layer.region,
-            shape: layer.fx.shape.map(|shape| platform::vulkan_compositor::VulkanShape {
-                w: shape.w,
-                h: shape.h,
-                radius: shape.radius,
-                border: shape.border,
-                border_rgb: shape.border_rgb,
-            }),
+            shape: layer
+                .fx
+                .shape
+                .map(|shape| platform::vulkan_compositor::VulkanShape {
+                    w: shape.w,
+                    h: shape.h,
+                    radius: shape.radius,
+                    border: shape.border,
+                    border_rgb: shape.border_rgb,
+                }),
             shadow: layer
                 .fx
                 .shadow
@@ -830,15 +867,29 @@ fn render_layers_vulkan(
         Target::Program => (false, true),
         Target::Preview(..) => (true, false),
     };
-    let frame = vulkan
-        .lock()
-        .render_nv12(width, height, &gpu_layers, bt601, video_range)
-        .map_err(VulkanRenderError::Failed)?;
     let matrix = if bt601 {
         ColorMatrix::Bt601
     } else {
         ColorMatrix::Bt709
     };
+    if gpu_output {
+        let texture = vulkan
+            .lock()
+            .render_rgba_texture(width, height, &gpu_layers, bt601, video_range)
+            .map_err(VulkanRenderError::Failed)?;
+        let format = if video_range {
+            PIXEL_FORMAT_NV12_VIDEO_RANGE
+        } else {
+            PIXEL_FORMAT_NV12_FULL_RANGE
+        };
+        return PixelBuffer::from_gpu_texture(width, height, format, matrix, texture).ok_or_else(
+            || VulkanRenderError::Failed("no se pudo publicar la salida GPU Vulkan".to_string()),
+        );
+    }
+    let frame = vulkan
+        .lock()
+        .render_nv12(width, height, &gpu_layers, bt601, video_range)
+        .map_err(VulkanRenderError::Failed)?;
     nv12_frame_data_to_buffer(frame, matrix, video_range).ok_or_else(|| {
         VulkanRenderError::Failed("no se pudo copiar la salida NV12 Vulkan".to_string())
     })
@@ -932,7 +983,7 @@ fn measure_text(text: &str, size: f32) -> Option<(f32, f32)> {
 }
 
 fn rasterize_text(text: &str, size: f32, rgb_value: u32) -> Option<PixelBuffer> {
-    use ab_glyph::{point, Font, ScaleFont};
+    use ab_glyph::{Font, ScaleFont, point};
     if text.is_empty() {
         return None;
     }
@@ -1138,8 +1189,7 @@ fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer)
             };
             let base_alpha = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
             let rgbf = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
-            let Some((srgb, sa)) = shape_adjusted(layer, rgbf, base_alpha, local_x, local_y)
-            else {
+            let Some((srgb, sa)) = shape_adjusted(layer, rgbf, base_alpha, local_x, local_y) else {
                 continue;
             };
             let px = &mut dst[y * width + x];
@@ -1305,7 +1355,11 @@ mod tests {
         let mut scene = Scene::new("Efectos");
         let mut source = Source::new(
             "Pantalla",
-            SourceKind::Display { display_id: 1, show_cursor: false, uuid: None },
+            SourceKind::Display {
+                display_id: 1,
+                show_cursor: false,
+                uuid: None,
+            },
             (64, 64),
         );
         source.x = 16.0;
@@ -1323,7 +1377,10 @@ mod tests {
         compositor.set_canvas(64, 64);
         let frame = bgra_frame(32, 32, [255, 0, 0, 255]);
         let layers = compositor.compose(&scene, |_| {
-            Some(SourceFrame { frame: frame.clone(), person: None })
+            Some(SourceFrame {
+                frame: frame.clone(),
+                person: None,
+            })
         });
         assert_eq!(layers.len(), 2, "sombra + contenido");
         assert!(layers[0].fx.shadow.is_some());
@@ -1335,7 +1392,10 @@ mod tests {
         let center = luma(&out, 32, 32);
         assert!(outside <= 40, "fuera debería quedar oscuro: {outside}");
         assert!(border > 190, "borde blanco inesperado: {border}");
-        assert!((50..=80).contains(&center), "centro rojo inesperado: {center}");
+        assert!(
+            (50..=80).contains(&center),
+            "centro rojo inesperado: {center}"
+        );
     }
 
     #[test]
@@ -1349,7 +1409,11 @@ mod tests {
         let mut scene = Scene::new("Efectos Vulkan");
         let mut source = Source::new(
             "Pantalla",
-            SourceKind::Display { display_id: 1, show_cursor: false, uuid: None },
+            SourceKind::Display {
+                display_id: 1,
+                show_cursor: false,
+                uuid: None,
+            },
             (64, 64),
         );
         source.x = 16.0;
@@ -1367,12 +1431,18 @@ mod tests {
         compositor.set_canvas(64, 64);
         let frame = bgra_frame(32, 32, [255, 0, 0, 255]);
         let layers = compositor.compose(&scene, |_| {
-            Some(SourceFrame { frame: frame.clone(), person: None })
+            Some(SourceFrame {
+                frame: frame.clone(),
+                person: None,
+            })
         });
         let out = compositor.render(&layers, Target::Program).unwrap();
         let border = luma(&out, 18, 32);
         let center = luma(&out, 32, 32);
         assert!(border > 190, "borde Vulkan inesperado: {border}");
-        assert!((50..=80).contains(&center), "centro Vulkan inesperado: {center}");
+        assert!(
+            (50..=80).contains(&center),
+            "centro Vulkan inesperado: {center}"
+        );
     }
 }

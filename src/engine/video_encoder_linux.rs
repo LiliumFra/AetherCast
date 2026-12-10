@@ -108,13 +108,19 @@ impl KeyframeClock {
 }
 
 enum LinuxEncoderBackend {
+    VulkanVideo(platform::vulkan_video::VulkanVideoEncoder),
     Nvenc(platform::nvenc::NvencH264Encoder),
     OpenH264(platform::h264::H264Encoder),
 }
 
 impl LinuxEncoderBackend {
-    fn encode_nv12(&mut self, frame: &PixelBuffer, keyframe: bool) -> Result<platform::h264::EncodedFrame, String> {
+    fn encode_nv12(
+        &mut self,
+        frame: &PixelBuffer,
+        keyframe: bool,
+    ) -> Result<platform::h264::EncodedFrame, String> {
         match self {
+            Self::VulkanVideo(encoder) => encoder.encode_nv12(frame, keyframe),
             Self::Nvenc(encoder) => encoder.encode_nv12(frame, keyframe),
             Self::OpenH264(encoder) => encoder.encode_nv12(frame, keyframe),
         }
@@ -122,6 +128,7 @@ impl LinuxEncoderBackend {
 
     fn set_bitrate(&mut self, kbps: u32) -> bool {
         match self {
+            Self::VulkanVideo(encoder) => encoder.set_bitrate(kbps),
             Self::Nvenc(encoder) => encoder.set_bitrate(kbps),
             Self::OpenH264(encoder) => encoder.set_bitrate(kbps),
         }
@@ -146,7 +153,12 @@ impl VideoEncoder {
         Self::new_track(cfg, 0, (cfg.width, cfg.height), sink)
     }
 
-    pub fn new_track(cfg: &VideoEncoderConfig, track: u8, input_size: (u32, u32), sink: PacketSink) -> Result<Self> {
+    pub fn new_track(
+        cfg: &VideoEncoderConfig,
+        track: u8,
+        input_size: (u32, u32),
+        sink: PacketSink,
+    ) -> Result<Self> {
         Self::new_in_group(cfg, track, input_size, sink, KeyframeClock::new())
     }
 
@@ -163,7 +175,8 @@ impl VideoEncoder {
         let high_profile = cfg.profile == H264Profile::High;
         let mut backend = None;
         if cfg.kind == EncoderKind::HevcHardware {
-            match platform::nvenc::NvencEncoder::new_hevc(
+            match platform::vulkan_video::VulkanVideoEncoder::new(
+                platform::vulkan_video::VulkanVideoCodec::Hevc,
                 cfg.width,
                 cfg.height,
                 cfg.fps,
@@ -173,10 +186,26 @@ impl VideoEncoder {
                 cfg.real_time,
             ) {
                 Ok(encoder) => {
-                    log::info!("HEVC Linux: codificación NVENC por hardware activa");
-                    backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                    log::info!("HEVC Linux: codificación Vulkan Video por hardware activa");
+                    backend = Some(LinuxEncoderBackend::VulkanVideo(encoder));
                 }
-                Err(error) => bail!("HEVC hardware no está disponible en esta máquina Linux (NVENC: {error}); Vulkan Video multi-vendor aún está pendiente"),
+                Err(vulkan_error) => match platform::nvenc::NvencEncoder::new_hevc(
+                    cfg.width,
+                    cfg.height,
+                    cfg.fps,
+                    cfg.bitrate_kbps,
+                    cfg.keyframe_sec,
+                    cfg.rate_control == RateControl::Abr,
+                    cfg.real_time,
+                ) {
+                    Ok(encoder) => {
+                        log::info!("HEVC Linux: codificación NVENC por hardware activa");
+                        backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                    }
+                    Err(nvenc_error) => bail!(
+                        "HEVC hardware no está disponible en esta máquina Linux (Vulkan Video: {vulkan_error}; NVENC: {nvenc_error})"
+                    ),
+                },
             }
         } else if cfg.kind == EncoderKind::H264Hardware {
             let profile = match cfg.profile {
@@ -184,24 +213,49 @@ impl VideoEncoder {
                 H264Profile::Main => platform::nvenc::NvencH264Profile::Main,
                 H264Profile::High => platform::nvenc::NvencH264Profile::High,
             };
-            match platform::nvenc::NvencH264Encoder::new(
+            match platform::vulkan_video::VulkanVideoEncoder::new(
+                platform::vulkan_video::VulkanVideoCodec::H264,
                 cfg.width,
                 cfg.height,
                 cfg.fps,
                 cfg.bitrate_kbps,
                 cfg.keyframe_sec,
-                profile,
                 cfg.rate_control == RateControl::Abr,
                 cfg.real_time,
             ) {
                 Ok(encoder) => {
-                    log::info!("H.264 Linux: codificación NVENC por hardware activa");
-                    backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                    log::info!("H.264 Linux: codificación Vulkan Video por hardware activa");
+                    backend = Some(LinuxEncoderBackend::VulkanVideo(encoder));
                 }
-                Err(error) => log::warn!("NVENC no disponible; H.264 cae a OpenH264: {error}"),
+                Err(vulkan_error) => {
+                    log::warn!(
+                        "Vulkan Video H.264 no disponible; se prueba NVENC/OpenH264: {vulkan_error}"
+                    );
+                    match platform::nvenc::NvencH264Encoder::new(
+                        cfg.width,
+                        cfg.height,
+                        cfg.fps,
+                        cfg.bitrate_kbps,
+                        cfg.keyframe_sec,
+                        profile,
+                        cfg.rate_control == RateControl::Abr,
+                        cfg.real_time,
+                    ) {
+                        Ok(encoder) => {
+                            log::info!("H.264 Linux: codificación NVENC por hardware activa");
+                            backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                        }
+                        Err(error) => {
+                            log::warn!("NVENC no disponible; H.264 cae a OpenH264: {error}")
+                        }
+                    }
+                }
             }
         }
-        let hardware = matches!(backend, Some(LinuxEncoderBackend::Nvenc(_)));
+        let hardware = matches!(
+            backend,
+            Some(LinuxEncoderBackend::Nvenc(_) | LinuxEncoderBackend::VulkanVideo(_))
+        );
         let encoder = match backend {
             Some(backend) => backend,
             None => LinuxEncoderBackend::OpenH264(
@@ -234,6 +288,13 @@ impl VideoEncoder {
         Some(self.hardware)
     }
 
+    pub fn accepts_gpu_frames(&self) -> bool {
+        matches!(
+            &*self.encoder.lock(),
+            LinuxEncoderBackend::VulkanVideo(_)
+        )
+    }
+
     pub fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps.load(Ordering::Relaxed)
     }
@@ -259,11 +320,21 @@ impl VideoEncoder {
     #[cfg(test)]
     pub fn encode(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64) -> bool {
         let fps = self.cfg.fps.max(1);
-        let tick = FrameTick { index: pts_ms * u64::from(fps) / 1000, fps, align: 1 };
+        let tick = FrameTick {
+            index: pts_ms * u64::from(fps) / 1000,
+            fps,
+            align: 1,
+        };
         self.encode_at(frame, pts_ms, duration_ms, tick)
     }
 
-    pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, _duration_ms: u64, tick: FrameTick) -> bool {
+    pub fn encode_at(
+        &self,
+        frame: &PixelBuffer,
+        pts_ms: u64,
+        _duration_ms: u64,
+        tick: FrameTick,
+    ) -> bool {
         let keyframe = self.keyframe_at(tick);
         if frame.width() as u32 != self.input_size.0 || frame.height() as u32 != self.input_size.1 {
             self.failed.fetch_add(1, Ordering::Relaxed);
@@ -287,10 +358,18 @@ impl VideoEncoder {
             (self.sink)(flv::video_sequence_header_track(&config, hevc, self.track));
         }
         let len = encoded.avcc.len();
-        let Some(packet) = flv::video_frame_track(len, encoded.keyframe, pts_ms as u32, 0, hevc, self.track, |dst| {
-            dst.extend_from_slice(&encoded.avcc);
-            true
-        }) else {
+        let Some(packet) = flv::video_frame_track(
+            len,
+            encoded.keyframe,
+            pts_ms as u32,
+            0,
+            hevc,
+            self.track,
+            |dst| {
+                dst.extend_from_slice(&encoded.avcc);
+                true
+            },
+        ) else {
             self.failed.fetch_add(1, Ordering::Relaxed);
             return false;
         };

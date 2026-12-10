@@ -33,6 +33,9 @@ struct Storage {
     matrix: ColorMatrix,
     p3: bool,
     planes: Vec<PlaneStorage>,
+    /// Salida intermedia RGBA/BGRA residente en GPU. Cuando existe, el camino
+    /// Vulkan Video puede consumirla sin readback; `planes` puede estar vacío.
+    gpu_texture: Option<wgpu::Texture>,
 }
 
 impl Storage {
@@ -74,7 +77,15 @@ impl Storage {
             }],
             _ => return None,
         };
-        Some(Self { width, height, pixel_format, matrix, p3: false, planes })
+        Some(Self {
+            width,
+            height,
+            pixel_format,
+            matrix,
+            p3: false,
+            planes,
+            gpu_texture: None,
+        })
     }
 }
 
@@ -103,7 +114,10 @@ impl PixelBuffer {
     }
 
     pub fn is_planar(&self) -> bool {
-        self.0.planes.len() > 1
+        matches!(
+            self.0.pixel_format,
+            PIXEL_FORMAT_NV12_VIDEO_RANGE | PIXEL_FORMAT_NV12_FULL_RANGE
+        )
     }
 
     pub fn is_bt601(&self) -> bool {
@@ -112,6 +126,43 @@ impl PixelBuffer {
 
     pub fn is_p3(&self) -> bool {
         self.0.p3
+    }
+
+    /// Crea un frame lógico NV12 cuyo color todavía está en una textura BGRA/RGBA
+    /// del dispositivo Vulkan compartido. El codificador Vulkan Video realiza la
+    /// conversión en GPU; consumidores CPU no deben usar este backing.
+    pub fn from_gpu_texture(
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        matrix: ColorMatrix,
+        texture: wgpu::Texture,
+    ) -> Option<Self> {
+        if texture.width() != width
+            || texture.height() != height
+            || !texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !matches!(
+                pixel_format,
+                PIXEL_FORMAT_NV12_VIDEO_RANGE | PIXEL_FORMAT_NV12_FULL_RANGE
+            )
+        {
+            return None;
+        }
+        Some(Self(Arc::new(Storage {
+            width: width as usize,
+            height: height as usize,
+            pixel_format,
+            matrix,
+            p3: false,
+            planes: Vec::new(),
+            gpu_texture: Some(texture),
+        })))
+    }
+
+    pub fn gpu_texture(&self) -> Option<&wgpu::Texture> {
+        self.0.gpu_texture.as_ref()
     }
 
     /// Devuelve un guardián de lectura. En el backend CPU no hace falta bloquear
@@ -133,7 +184,9 @@ impl Plane<'_> {
     /// Los primeros `len` bytes de la fila `y` (menos si no caben).
     pub fn row(&self, y: usize, len: usize) -> &[u8] {
         let start = y.saturating_mul(self.stride).min(self.data.len());
-        let end = start.saturating_add(len.min(self.stride)).min(self.data.len());
+        let end = start
+            .saturating_add(len.min(self.stride))
+            .min(self.data.len());
         &self.data[start..end]
     }
 }
@@ -154,7 +207,12 @@ pub struct ReadLock<'a> {
 impl ReadLock<'_> {
     pub fn plane(&self, index: usize) -> Option<Plane<'_>> {
         let plane = self.buf.0.planes.get(index)?;
-        Some(Plane { data: &plane.data, stride: plane.stride, width: plane.width, height: plane.height })
+        Some(Plane {
+            data: &plane.data,
+            stride: plane.stride,
+            width: plane.width,
+            height: plane.height,
+        })
     }
 }
 
@@ -189,7 +247,12 @@ impl WriteLock<'_> {
     pub fn plane_mut(&mut self, index: usize) -> Option<PlaneMut<'_>> {
         let storage = Arc::get_mut(&mut self.buf.0.0)?;
         let plane = storage.planes.get_mut(index)?;
-        Some(PlaneMut { data: &mut plane.data, stride: plane.stride, width: plane.width, height: plane.height })
+        Some(PlaneMut {
+            data: &mut plane.data,
+            stride: plane.stride,
+            width: plane.width,
+            height: plane.height,
+        })
     }
 }
 
@@ -211,7 +274,12 @@ pub struct BufferPool {
 impl BufferPool {
     pub fn new(width: u32, height: u32, pixel_format: u32, matrix: ColorMatrix) -> Option<Self> {
         Storage::new(width, height, pixel_format, matrix)?;
-        Some(Self { width, height, pixel_format, matrix })
+        Some(Self {
+            width,
+            height,
+            pixel_format,
+            matrix,
+        })
     }
 
     pub fn release_unused(&self) {}

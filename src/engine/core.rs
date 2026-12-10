@@ -27,7 +27,7 @@ use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -368,6 +368,22 @@ struct Inner {
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Engine es clonable: el dispositivo compartido no puede reiniciarse cuando
+        // `shutdown()` cierra el primer handle, porque otros clones/encoders aún pueden
+        // tener texturas del dispositivo anterior. Se reinicia sólo cuando desaparece
+        // el último `Inner` y además el apagado explícito ya unió los hilos.
+        if ACTIVE_ENGINES.fetch_sub(1, Ordering::AcqRel) == 1
+            && !self.running.load(Ordering::Relaxed)
+            && self.threads.lock().is_empty()
+        {
+            platform::vulkan_shared::shutdown();
+        }
+    }
+}
+
 #[derive(Default)]
 struct AudioSessions {
     mic: Option<(Option<String>, CaptureSessionHandle)>,
@@ -610,6 +626,8 @@ impl Engine {
             .spawn(move || compositor_loop(weak, adapt_tx))
             .expect("spawn compositor thread");
         inner.threads.lock().extend([bitrate_thread, compositor_thread]);
+        #[cfg(target_os = "linux")]
+        ACTIVE_ENGINES.fetch_add(1, Ordering::AcqRel);
         let engine = Self { inner };
         engine.inner.sync_captures();
         engine.apply_audio(&config.audio);
@@ -1578,6 +1596,9 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
 // Hilo de composición
 // =====================================================================
 
+#[cfg(target_os = "linux")]
+static ACTIVE_ENGINES: AtomicUsize = AtomicUsize::new(0);
+
 const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 const PREVIEW_POKE_NS: u64 = 700_000_000;
 
@@ -2018,6 +2039,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             twitch_outputs[i] = None;
                             // Con una alerta de Twitch, el preview sale de la copia que la lleva.
                             let scaled = (wants_preview && !comp.shows_twitch_alert()).then_some(preview_size[i]);
+                            #[cfg(target_os = "linux")]
+                            comp.set_zero_copy_output(encoder.as_ref().is_some_and(|(encoders, _)| {
+                                encoders.iter().all(|(encoder, _, _)| encoder.accepts_gpu_frames())
+                            }));
                             let enqueued = time_stage(profile, &mut program, || {
                                 submit_scene(comp, shown, from, wall_ms, Target::Program, scaled)
                             });

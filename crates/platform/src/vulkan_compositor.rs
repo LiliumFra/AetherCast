@@ -35,11 +35,13 @@ pub struct Nv12Planes<'a> {
 }
 
 /// Contenido rasterizable de una capa.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum VulkanLayerContent<'a> {
     /// RGB empaquetado como 0xRRGGBB, opaco.
     Color(u32),
     Bgra(BgraPlane<'a>),
+    /// Textura BGRA/RGBA ya residente en este mismo dispositivo wgpu/Vulkan.
+    BgraTexture(wgpu::Texture),
     Nv12(Nv12Planes<'a>),
 }
 
@@ -61,7 +63,7 @@ pub struct VulkanShadow {
 }
 
 /// Capa en coordenadas de píxel del lienzo. `region` es el recorte UV [u0,v0,u1,v1].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VulkanLayer<'a> {
     pub content: VulkanLayerContent<'a>,
     pub x: f32,
@@ -101,6 +103,8 @@ pub struct VulkanCompositor {
     // liberarse antes que `queue`/`device`; en NVIDIA, si un bind group queda como
     // última referencia del contexto wgpu, el driver puede segfaultar al salir.
     targets: HashMap<(u32, u32, bool, bool), TargetResources>,
+    retired_targets: Vec<TargetResources>,
+    retired_frames: Vec<FrameKeepalive>,
     color_pipeline: wgpu::RenderPipeline,
     bgra_pipeline: wgpu::RenderPipeline,
     nv12_pipeline: wgpu::RenderPipeline,
@@ -116,8 +120,25 @@ pub struct VulkanCompositor {
     adapter_name: String,
 }
 
+impl Drop for VulkanCompositor {
+    fn drop(&mut self) {
+        // La salida zero-copy no espera cada submission frame a frame. Antes de
+        // destruir targets/vistas persistentes hay que dejar que la cola termine;
+        // si no, wgpu puede resolver una vista ya destruida al finalizar comandos.
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+#[allow(dead_code)]
+struct FrameKeepalive {
+    buffers: Vec<wgpu::Buffer>,
+    textures: Vec<wgpu::Texture>,
+    views: Vec<wgpu::TextureView>,
+    bind_groups: Vec<wgpu::BindGroup>,
+}
+
 struct TargetResources {
-    _color_texture: wgpu::Texture,
+    color_texture: wgpu::Texture,
     _params_buffer: wgpu::Buffer,
     color_view: wgpu::TextureView,
     nv12_buffer: wgpu::Buffer,
@@ -134,33 +155,10 @@ impl VulkanCompositor {
     /// Inicializa un dispositivo Vulkan sin surface. Falla si el sistema sólo
     /// ofrece GL u otro backend: la ruta de composición de este módulo debe ser Vulkan.
     pub fn new() -> Result<Self, String> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|error| format!("no hay adaptador Vulkan usable: {error}"))?;
-        let info = adapter.get_info();
-        if info.backend != wgpu::Backend::Vulkan {
-            return Err(format!("wgpu eligió {:?}, no Vulkan", info.backend));
-        }
-        let required_limits = wgpu::Limits::downlevel_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("midulive-vulkan-compositor"),
-            required_features: wgpu::Features::empty(),
-            required_limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        }))
-        .map_err(|error| format!("no se pudo crear el dispositivo wgpu/Vulkan: {error}"))?;
-
+        let shared = crate::vulkan_shared::shared()?;
+        let device = shared.device.clone();
+        let queue = shared.queue.clone();
+        let adapter_name = shared.adapter_name.clone();
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("midulive-layer-uniform-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -276,9 +274,10 @@ impl VulkanCompositor {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let adapter_name = info.name;
         Ok(Self {
             targets: HashMap::new(),
+            retired_targets: Vec::new(),
+            retired_frames: Vec::new(),
             color_pipeline,
             bgra_pipeline,
             nv12_pipeline,
@@ -297,6 +296,39 @@ impl VulkanCompositor {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// Rasteriza capas y devuelve la textura BGRA del dispositivo compartido,
+    /// sin readback ni conversión CPU. Vulkan Video la convierte a NV12 en GPU.
+    pub fn render_rgba_texture(
+        &mut self,
+        width: u32,
+        height: u32,
+        layers: &[VulkanLayer<'_>],
+        bt601: bool,
+        video_range: bool,
+    ) -> Result<wgpu::Texture, String> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(format!("tamaño de lienzo no admitido {width}x{height}"));
+        }
+        if !self
+            .targets
+            .contains_key(&(width, height, bt601, video_range))
+            && self.targets.len() >= 8
+        {
+            self.retire_current_targets();
+        }
+        self.ensure_target(width, height, bt601, video_range)?;
+        let (texture, keepalive) = {
+            let target = self
+                .targets
+                .get(&(width, height, bt601, video_range))
+                .ok_or("target Vulkan no inicializado")?;
+            let (_, keepalive) = self.render_color_layers(width, height, layers, target)?;
+            (target.color_texture.clone(), keepalive)
+        };
+        self.retire_keepalive(keepalive);
+        Ok(texture)
     }
 
     /// Rasteriza capas y convierte el resultado a NV12 compacto. `bt601` y
@@ -320,7 +352,7 @@ impl VulkanCompositor {
             .contains_key(&(width, height, bt601, video_range))
             && self.targets.len() >= 8
         {
-            self.targets.clear();
+            self.retire_current_targets();
         }
         self.ensure_target(width, height, bt601, video_range)?;
         let target = self
@@ -328,145 +360,15 @@ impl VulkanCompositor {
             .get(&(width, height, bt601, video_range))
             .ok_or("target Vulkan no inicializado")?;
 
-        // Los recursos temporales deben vivir hasta después de `submit`: los
-        // comandos y bind groups aún pueden estar referenciándolos en GPU.
-        let mut keepalive_buffers: Vec<wgpu::Buffer> = Vec::new();
-        let mut keepalive_textures: Vec<wgpu::Texture> = Vec::new();
-        let mut keepalive_views: Vec<wgpu::TextureView> = Vec::new();
-        let mut keepalive_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("midulive-vulkan-compositor-encoder"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("midulive-layer-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.color_view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            for layer in layers {
-                if layer.w <= 0.0 || layer.h <= 0.0 || layer.opacity <= 0.0 {
-                    continue;
-                }
-                let uniform = layer_uniform(layer, width, height);
-                let uniform_buffer =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("midulive-layer-uniform"),
-                            contents: bytemuck::bytes_of(&uniform),
-                            usage: wgpu::BufferUsages::UNIFORM,
-                        });
-                keepalive_buffers.push(uniform_buffer.clone());
-                match layer.content {
-                    VulkanLayerContent::Color(_) => {
-                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("midulive-color-bind-group"),
-                            layout: &self.uniform_layout,
-                            entries: &[wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: uniform_buffer.as_entire_binding(),
-                            }],
-                        });
-                        keepalive_bind_groups.push(bind.clone());
-                        pass.set_pipeline(&self.color_pipeline);
-                        pass.set_bind_group(0, &bind, &[]);
-                        pass.draw(0..4, 0..1);
-                    }
-                    VulkanLayerContent::Bgra(plane) => {
-                        let Some(texture) = self.upload_bgra(plane) else {
-                            continue;
-                        };
-                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("midulive-bgra-bind-group"),
-                            layout: &self.bgra_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: uniform_buffer.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                                },
-                            ],
-                        });
-                        keepalive_textures.push(texture.clone());
-                        keepalive_views.push(view.clone());
-                        keepalive_bind_groups.push(bind.clone());
-                        pass.set_pipeline(&self.bgra_pipeline);
-                        pass.set_bind_group(0, &bind, &[]);
-                        pass.draw(0..4, 0..1);
-                    }
-                    VulkanLayerContent::Nv12(planes) => {
-                        let Some((y_texture, uv_texture)) = self.upload_nv12(planes) else {
-                            continue;
-                        };
-                        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
-                        let uv_view =
-                            uv_texture.create_view(&wgpu::TextureViewDescriptor::default());
-                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("midulive-nv12-bind-group"),
-                            layout: &self.nv12_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: uniform_buffer.as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::TextureView(&y_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::TextureView(&uv_view),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                                },
-                            ],
-                        });
-                        keepalive_textures.push(y_texture.clone());
-                        keepalive_textures.push(uv_texture.clone());
-                        keepalive_views.push(y_view.clone());
-                        keepalive_views.push(uv_view.clone());
-                        keepalive_bind_groups.push(bind.clone());
-                        pass.set_pipeline(&self.nv12_pipeline);
-                        pass.set_bind_group(0, &bind, &[]);
-                        pass.draw(0..4, 0..1);
-                    }
-                }
-            }
-        }
-        // wgpu/llvmpipe no garantiza de forma fiable la visibilidad render→compute
-        // dentro de la misma submission (se observaron frames negros aleatorios).
-        // La primera versión prioriza exactitud: separa las submissions y espera
-        // a la rasterización antes de convertir a NV12. Cuando se implementen
-        // barreras/recursos persistentes con ash podrá eliminarse esta espera.
-        let render_submission = self.queue.submit(std::iter::once(encoder.finish()));
+        let (render_submission, render_keepalive) = self.render_color_layers(width, height, layers, target)?;
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(render_submission),
                 timeout: Some(std::time::Duration::from_secs(10)),
             })
             .map_err(|error| format!("falló la espera del render Vulkan: {error}"))?;
+        drop(render_keepalive);
+        self.retired_targets.clear();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -529,13 +431,245 @@ impl VulkanCompositor {
         );
         drop(mapped);
         target.readback_buffer.unmap();
-        drop((
-            keepalive_buffers,
-            keepalive_textures,
-            keepalive_views,
-            keepalive_bind_groups,
-        ));
         Ok(out)
+    }
+
+    /// Rasteriza las capas en el target BGRA persistente. Los recursos temporales
+    /// pueden soltarse tras `submit`: wgpu conserva las referencias internas hasta
+    /// completar el comando en GPU.
+    fn render_color_layers(
+        &self,
+        width: u32,
+        height: u32,
+        layers: &[VulkanLayer<'_>],
+        target: &TargetResources,
+    ) -> Result<(wgpu::SubmissionIndex, FrameKeepalive), String> {
+        // wgpu no conserva siempre las vistas/bind groups temporales hasta ejecutar
+        // el comando (se reprodució como `TextureViewId` inexistente). El caller
+        // los retiene hasta esperar la submission o durante unos pocos frames.
+
+        let mut keepalive_buffers: Vec<wgpu::Buffer> = Vec::new();
+        let mut keepalive_textures: Vec<wgpu::Texture> = Vec::new();
+        let mut keepalive_views: Vec<wgpu::TextureView> = Vec::new();
+        let mut keepalive_bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("midulive-vulkan-compositor-encoder"),
+            });
+        // Una variante de Twitch puede recomponer la salida Program sobre sí misma.
+        // Vulkan prohíbe muestrear la textura que simultáneamente es attachment;
+        // copia esa entrada a una textura temporal dentro de GPU.
+        let self_input_copy = layers
+            .iter()
+            .find_map(|layer| match &layer.content {
+                VulkanLayerContent::BgraTexture(texture) if *texture == target.color_texture => {
+                    Some(texture.clone())
+                }
+                _ => None,
+            })
+            .map(|texture| {
+                let copy = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("midulive-vulkan-self-input-copy"),
+                    size: texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: texture.format(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                encoder.copy_texture_to_texture(
+                    texture.as_image_copy(),
+                    copy.as_image_copy(),
+                    texture.size(),
+                );
+                copy
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("midulive-layer-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for layer in layers {
+                if layer.w <= 0.0 || layer.h <= 0.0 || layer.opacity <= 0.0 {
+                    continue;
+                }
+                let uniform = layer_uniform(layer, width, height);
+                let uniform_buffer =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("midulive-layer-uniform"),
+                            contents: bytemuck::bytes_of(&uniform),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                keepalive_buffers.push(uniform_buffer.clone());
+                match &layer.content {
+                    VulkanLayerContent::Color(_) => {
+                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("midulive-color-bind-group"),
+                            layout: &self.uniform_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: uniform_buffer.as_entire_binding(),
+                            }],
+                        });
+                        keepalive_bind_groups.push(bind.clone());
+                        pass.set_pipeline(&self.color_pipeline);
+                        pass.set_bind_group(0, &bind, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
+                    VulkanLayerContent::Bgra(plane) => {
+                        let Some(texture) = self.upload_bgra(*plane) else {
+                            continue;
+                        };
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("midulive-bgra-bind-group"),
+                            layout: &self.bgra_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                            ],
+                        });
+                        keepalive_textures.push(texture.clone());
+                        keepalive_views.push(view.clone());
+                        keepalive_bind_groups.push(bind.clone());
+                        pass.set_pipeline(&self.bgra_pipeline);
+                        pass.set_bind_group(0, &bind, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
+                    VulkanLayerContent::BgraTexture(texture) => {
+                        let texture = if texture == &target.color_texture {
+                            self_input_copy.clone().unwrap_or_else(|| texture.clone())
+                        } else {
+                            texture.clone()
+                        };
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("midulive-bgra-texture-bind-group"),
+                            layout: &self.bgra_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                            ],
+                        });
+                        keepalive_textures.push(texture.clone());
+                        keepalive_views.push(view.clone());
+                        keepalive_bind_groups.push(bind.clone());
+                        pass.set_pipeline(&self.bgra_pipeline);
+                        pass.set_bind_group(0, &bind, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
+                    VulkanLayerContent::Nv12(planes) => {
+                        let Some((y_texture, uv_texture)) = self.upload_nv12(*planes) else {
+                            continue;
+                        };
+                        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let uv_view =
+                            uv_texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("midulive-nv12-bind-group"),
+                            layout: &self.nv12_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: uniform_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&y_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                },
+                            ],
+                        });
+                        keepalive_textures.push(y_texture.clone());
+                        keepalive_textures.push(uv_texture.clone());
+                        keepalive_views.push(y_view.clone());
+                        keepalive_views.push(uv_view.clone());
+                        keepalive_bind_groups.push(bind.clone());
+                        pass.set_pipeline(&self.nv12_pipeline);
+                        pass.set_bind_group(0, &bind, &[]);
+                        pass.draw(0..4, 0..1);
+                    }
+                }
+            }
+        }
+        // wgpu/llvmpipe no garantiza de forma fiable la visibilidad render→compute
+        // dentro de la misma submission (se observaron frames negros aleatorios).
+        // La primera versión prioriza exactitud: separa las submissions y espera
+        // a la rasterización antes de convertir a NV12. Cuando se implementen
+        // barreras/recursos persistentes con ash podrá eliminarse esta espera.
+        if let Some(copy) = self_input_copy {
+            keepalive_textures.push(copy);
+        }
+        let render_submission = self.queue.submit(std::iter::once(encoder.finish()));
+        Ok((
+            render_submission,
+            FrameKeepalive {
+                buffers: keepalive_buffers,
+                textures: keepalive_textures,
+                views: keepalive_views,
+                bind_groups: keepalive_bind_groups,
+            },
+        ))
+    }
+
+    fn retire_current_targets(&mut self) {
+        let old_targets = std::mem::take(&mut self.targets);
+        self.retired_targets.extend(old_targets.into_values());
+    }
+
+    fn retire_keepalive(&mut self, keepalive: FrameKeepalive) {
+        if self
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map(|status| status.is_queue_empty())
+            .unwrap_or(false)
+        {
+            self.retired_frames.clear();
+            self.retired_targets.clear();
+        }
+        self.retired_frames.push(keepalive);
     }
 
     fn ensure_target(
@@ -621,7 +755,7 @@ impl VulkanCompositor {
         self.targets.insert(
             (width, height, bt601, video_range),
             TargetResources {
-                _color_texture: color_texture,
+                color_texture,
                 _params_buffer: params_buffer,
                 color_view,
                 nv12_buffer,
@@ -850,17 +984,19 @@ struct ConvertParams {
 }
 
 fn layer_uniform(layer: &VulkanLayer<'_>, width: u32, height: u32) -> LayerUniform {
-    let (color, conversion) = match layer.content {
+    let (color, conversion) = match &layer.content {
         VulkanLayerContent::Color(rgb) => (
             [
-                ((rgb >> 16) & 255) as f32 / 255.0,
-                ((rgb >> 8) & 255) as f32 / 255.0,
-                (rgb & 255) as f32 / 255.0,
+                ((*rgb >> 16) & 255) as f32 / 255.0,
+                ((*rgb >> 8) & 255) as f32 / 255.0,
+                (*rgb & 255) as f32 / 255.0,
                 1.0,
             ],
             [layer.opacity, 0.0, 0.0, 0.0],
         ),
-        VulkanLayerContent::Bgra(_) => ([0.0; 4], [layer.opacity, 0.0, 0.0, 0.0]),
+        VulkanLayerContent::Bgra(_) | VulkanLayerContent::BgraTexture(_) => {
+            ([0.0; 4], [layer.opacity, 0.0, 0.0, 0.0])
+        }
         VulkanLayerContent::Nv12(planes) => (
             [0.0; 4],
             [
@@ -1242,9 +1378,18 @@ mod tests {
         LOCK.lock().unwrap()
     }
 
+    struct SharedGuard;
+
+    impl Drop for SharedGuard {
+        fn drop(&mut self) {
+            crate::vulkan_shared::shutdown();
+        }
+    }
+
     #[test]
     fn renders_a_color_quad_to_nv12_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite compositor");
             return;
@@ -1280,6 +1425,7 @@ mod tests {
     #[test]
     fn alpha_blends_bgra_over_color_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite compositor");
             return;
@@ -1330,6 +1476,7 @@ mod tests {
     #[test]
     fn clips_rounded_corners_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite máscara");
             return;
@@ -1369,6 +1516,7 @@ mod tests {
     #[test]
     fn draws_shape_border_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite borde");
             return;
@@ -1405,6 +1553,7 @@ mod tests {
     #[test]
     fn draws_shape_shadow_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite sombra");
             return;
@@ -1455,6 +1604,7 @@ mod tests {
     #[test]
     fn samples_nv12_input_on_vulkan() {
         let _serial = test_lock();
+        let _shared_guard = SharedGuard;
         let Ok(mut compositor) = VulkanCompositor::new() else {
             eprintln!("wgpu/Vulkan no disponible; se omite NV12");
             return;
