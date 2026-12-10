@@ -13,3 +13,6 @@ pub mod i18n;
 pub mod flv;
 #[path = "../../../src/engine/rtmp.rs"]
 pub mod rtmp;
+
+#[path = "../../../src/timing.rs"]
+pub mod timing;
