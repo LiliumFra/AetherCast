@@ -216,6 +216,7 @@ pub struct DesktopCapture {
     context: ID3D11DeviceContext,
     graphics: GraphicsDevice,
     cached: Option<BgraTexture>,
+    staging: Option<ID3D11Texture2D>,
     // Keep the session and context confined to their creation thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -254,7 +255,7 @@ impl DesktopCapture {
             let duplication = unsafe { output.DuplicateOutput(&graphics.device)? };
             // SAFETY: owned live device; no external context access.
             let context = unsafe { graphics.device.GetImmediateContext()? };
-            return Ok(Self { duplication, context, graphics, cached: None, _thread: Default::default() });
+            return Ok(Self { duplication, context, graphics, cached: None, staging: None, _thread: Default::default() });
         }
         Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
     }
@@ -293,5 +294,77 @@ impl DesktopCapture {
         unsafe { self.graphics.device.GetDeviceRemovedReason()? };
         acquired.release()?;
         Ok(Some(DesktopFrame { texture: target, accumulated_frames: info.AccumulatedFrames, present_qpc: info.LastPresentTime }))
+    }
+}
+
+/// Map guard pairs every successful Map with Unmap, including error paths.
+struct ReadMap<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+}
+impl Drop for ReadMap<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard represents one successful subresource-0 Map;
+        // context and staging texture are live and confined to this thread.
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
+impl DesktopCapture {
+    /// CPU fallback for the MP4 writer. Read the latest frame into reusable
+    /// NV12 storage. This is intentionally NOT a zero-copy or HDR path.
+    /// Call only after a successful capture. No raw mapped pointer escapes.
+    pub fn read_latest_nv12(&mut self, output: &mut Vec<u8>) -> Result<(u32,u32)> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+        };
+        let source = self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        let (width,height) = source.dimensions();
+        if !(16..=7680).contains(&width) || !(16..=4320).contains(&height)
+            || width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        let recreate = self.staging.as_ref().is_none_or(|texture| {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the texture is owned and desc is writable.
+            unsafe { texture.GetDesc(&mut desc) };
+            (desc.Width,desc.Height) != (width,height)
+        });
+        if recreate {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width, Height: height, MipLevels: 1, ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0,
+            };
+            let mut texture = None;
+            // SAFETY: valid staging descriptor, output slot and same live device.
+            unsafe { self.graphics.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            self.staging = Some(texture.ok_or_else(|| Error::from_hresult(E_POINTER))?);
+        }
+        let staging = self.staging.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: same device and matching compatible formats, no active map;
+        // Map synchronizes the readback and writes a valid descriptor.
+        unsafe {
+            self.context.CopyResource(staging, &source.texture);
+            self.graphics.device.GetDeviceRemovedReason()?;
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        }
+        let _map = ReadMap { context: &self.context, texture: staging };
+        let (w,h,stride) = (width as usize,height as usize,mapped.RowPitch as usize);
+        let row = w * 4;
+        let len = stride.checked_mul(h-1).and_then(|n|n.checked_add(row))
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        if mapped.pData.is_null() || stride < row { return Err(Error::from_hresult(E_POINTER)); }
+        // SAFETY: D3D11 provides h rows with RowPitch bytes for a mapped BGRA
+        // texture; omit any padding after the last row. Map guard remains live.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
+        output.resize(w*h*3/2, 0);
+        crate::pixel_conversion::bgra_to_nv12(w,h,stride,bytes,output)
+            .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        Ok((width,height))
     }
 }
