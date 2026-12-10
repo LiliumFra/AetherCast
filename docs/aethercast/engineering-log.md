@@ -86,3 +86,7 @@ The gate binds modern Request and Session handles to the calling connection and 
 ### Linux: revoke ScreenCast after the portal loses ownership
 
 The local sequencing gate explicitly invalidates pending requests and granted sessions if the authenticated D-Bus daemon reports a replacement for the bound portal owner, or if the bus disconnects. It cannot be rearmed. The future adapter must authenticate the event headers, confirm ownership before use and stop already-open streams when notified. The gate does not connect to the bus or stop a real stream yet. See the [D-Bus NameOwnerChanged interface](https://dbus.freedesktop.org/doc/dbus-specification.html#bus-messages-name-owner-changed).
+
+### Portable RTMP: keep startup alive on optional legacy command failures
+
+Adapted the behavior of [Midulive RTMP compatibility change](https://github.com/midudev/midulive/commit/5530fcf) to AetherCast's existing reply/status flow. Only the generic NetConnection.Call.Failed error on the two optional legacy transaction IDs is allowed; explicit rejections and mandatory command errors remain fatal. Local TCP loopback verifies the unbroken createStream reply, not a platform broadcast or native Windows/macOS capture.

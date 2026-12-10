@@ -497,8 +497,8 @@ impl RtmpClient {
         client.wait_result(1.0).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;
 
         let key_amf = Amf::str(key);
-        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(2.0), Amf::Null, key_amf.clone()])?;
-        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(3.0), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(RELEASE_STREAM_TXN), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(FC_PUBLISH_TXN), Amf::Null, key_amf.clone()])?;
         client.send_command(0, &[Amf::str("createStream"), Amf::Number(4.0), Amf::Null])?;
         let result = client.wait_result(4.0).context(tr("No se pudo crear el stream", "Could not create the stream"))?;
         client.stream_id = result.get(3).and_then(Amf::as_f64).unwrap_or(1.0) as u32;
@@ -786,6 +786,9 @@ fn describe_status(cmd: &[Amf]) -> String {
     if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") }
 }
 
+const RELEASE_STREAM_TXN: f64 = 2.0;
+const FC_PUBLISH_TXN: f64 = 3.0;
+
 fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
     let name = cmd.first().and_then(Amf::as_str).unwrap_or("");
     if name == "close" {
@@ -794,6 +797,15 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
     let Some(info) = status_info(cmd) else { return Ok(()) };
     let level = info.get("level").and_then(Amf::as_str).unwrap_or("");
     let code = info.get("code").and_then(Amf::as_str).unwrap_or("");
+    // releaseStream/FCPublish are optional legacy calls. Match the exact
+    // generic failure and their transaction IDs only; do not ignore denial,
+    // publish failures, onStatus errors, or unrelated transaction errors.
+    if name == "_error"
+        && code == "NetConnection.Call.Failed"
+        && matches!(cmd.get(1).and_then(Amf::as_f64), Some(RELEASE_STREAM_TXN | FC_PUBLISH_TXN))
+    {
+        return Ok(());
+    }
     let fatal = level == "error"
         || ["BadName", "Failed", "Rejected", "Denied", "Closed", "InvalidApp"]
             .iter()
@@ -927,6 +939,51 @@ mod tests {
         received.resize(expected.len(), 0);
         peer.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
+    }
+
+    fn command_status(name: &str, txn: f64, code: &str) -> Vec<Amf> {
+        vec![
+            Amf::str(name),
+            Amf::Number(txn),
+            Amf::Null,
+            Amf::Object(vec![
+                ("level".to_owned(), Amf::str("error")),
+                ("code".to_owned(), Amf::str(code)),
+            ]),
+        ]
+    }
+
+    #[test]
+    fn legacy_generic_failures_do_not_block_create_stream() {
+        let (mut client, mut peer) = loopback_client();
+        let mut wire = Vec::new();
+        for txn in [RELEASE_STREAM_TXN, FC_PUBLISH_TXN] {
+            let mut body = Vec::new();
+            for value in command_status("_error", txn, "NetConnection.Call.Failed") {
+                value.encode(&mut body);
+            }
+            write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        }
+        let mut body = Vec::new();
+        for value in [Amf::str("_result"), Amf::Number(4.0), Amf::Null, Amf::Number(1.0)] {
+            value.encode(&mut body);
+        }
+        write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        peer.write_all(&wire).unwrap();
+        let result = client.wait_result(4.0).unwrap();
+        assert_eq!(result.get(3).and_then(Amf::as_f64), Some(1.0));
+    }
+
+    #[test]
+    fn non_generic_and_unrelated_errors_remain_fatal() {
+        for (kind, txn, code) in [
+            ("_error", 4.0, "NetConnection.Call.Failed"),
+            ("_error", 5.0, "NetConnection.Call.Failed"),
+            ("_error", RELEASE_STREAM_TXN, "NetConnection.Connect.Rejected"),
+            ("onStatus", FC_PUBLISH_TXN, "NetConnection.Call.Failed"),
+        ] {
+            assert!(check_fatal_status(&command_status(kind, txn, code)).is_err());
+        }
     }
 
     #[test]
