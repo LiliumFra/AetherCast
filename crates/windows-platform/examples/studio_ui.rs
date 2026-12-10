@@ -26,7 +26,7 @@ mod studio {
     }
     impl Studio{
         fn new(cx:&mut Context<Self>)->Self{
-            let mut studio=Self{focus:cx.focus_handle(),rows:Vec::new(),monitors:Vec::new(),selected:None,audio_devices:Vec::new(),audio_gains:Vec::new(),options:RecordingOptions::default(),loading:false,job:None,stopping:false,frames:0,
+            let mut studio=Self{focus:cx.focus_handle().tab_stop(true),rows:Vec::new(),monitors:Vec::new(),selected:None,audio_devices:Vec::new(),audio_gains:Vec::new(),options:RecordingOptions::default(),loading:false,job:None,stopping:false,frames:0,
                 directory:std::env::current_dir().ok(),status:"Select a monitor to record.".into()};
             studio.refresh(cx);studio
         }
@@ -181,7 +181,7 @@ mod studio {
                     }).unwrap_or(true)
                 });
                 let studio=Studio::new(cx);
-                studio.focus.focus(window);
+                studio.focus.focus(window,cx);
                 studio
             }));
             if let Err(error)=result{eprintln!("Could not open studio preview: {error}");cx.quit();return}
