@@ -3,8 +3,8 @@
 //! microphone is accessed. Start a local RTMP server separately.
 #[cfg(windows)]
 fn main() -> Result<(),Box<dyn std::error::Error>> {
-    use aethercast_windows_platform::{recording::{AudioSettings,VideoSettings},stream::VideoPublisher};
-    use aethercast_portable_core::{audio_mix::{mix_stereo,Track},audio_resample::Upsampler,pixel_conversion::bgra_to_nv12,scene_compose::{compose,Layer}};
+    use midulive_windows_platform::{recording::{AudioSettings,VideoSettings},stream::VideoPublisher};
+    use midulive_portable_core::{audio_mix::{mix_stereo,Track},audio_resample::Upsampler,pixel_conversion::bgra_to_nv12,scene_compose::{compose,Layer}};
     use std::time::{Duration,Instant};
     let mut args=std::env::args().skip(1);
     let Some(seconds)=args.next() else {
@@ -16,7 +16,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
     if !(1..=60).contains(&seconds)||port==0||args.next().is_some(){return Err("invalid arguments".into())}
     let settings=VideoSettings{width:320,height:240,fps:30,bitrate:500_000,allow_hardware:false};
     let audio=AudioSettings{sample_rate:48_000,channels:2,bytes_per_second:16_000};
-    let mut publisher=VideoPublisher::connect_with_audio(&format!("rtmp://127.0.0.1:{port}/live"),"aethercast-test",settings,Some(audio))?;
+    let mut publisher=VideoPublisher::connect_with_audio(&format!("rtmp://127.0.0.1:{port}/live"),"midulive-test",settings,Some(audio))?;
     let mut pcm=Vec::with_capacity(1600*4);
     let mut frame=vec![128;settings.frame_bytes()? as usize];
     let mut source=vec![0u8;320*240*4];
