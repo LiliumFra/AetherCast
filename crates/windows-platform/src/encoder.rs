@@ -31,7 +31,7 @@ impl H264Encoder {
         let mut packetizer=AvcPacketizer::default();
         // SAFETY: COM and MF initialized on this thread; all interfaces owned.
         let transform:IMFTransform=unsafe{
-            let t:IMFTransform=CoCreateInstance(&CLSID_MSH264EncoderMFT,None,CLSCTX_INPROC_SERVER)?;
+            let t:IMFTransform=CoCreateInstance(&CMSH264EncoderMFT,None,CLSCTX_INPROC_SERVER)?;
             let output=media_type(settings,&MFVideoFormat_H264,true)?;
             output.SetUINT32(&MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_Base.0 as u32)?;
             t.SetOutputType(0,&output,0)?;
@@ -75,16 +75,47 @@ impl H264Encoder {
     }
     fn drain_available(&mut self)->Result<Vec<EncodedFrame>>{
         let mut frames=Vec::new();
+        for (time,bytes) in drain_transform(&self.transform)? {
+            if time<0{return Err(Error::from_hresult(E_FAIL))}
+            if let Some(access_unit)=self.packetizer.packetize(&bytes).map_err(|_|Error::from_hresult(E_FAIL))?{
+                frames.push(EncodedFrame{time_100ns:time,access_unit});
+            }
+        }
+        Ok(frames)
+    }
+    /// End stream and drain delayed access units. Consume the session.
+    pub fn finish(mut self)->Result<Vec<EncodedFrame>>{
+        if self.failed{return Err(Error::from_hresult(E_FAIL))}
+        // SAFETY: initialized synchronous transform, no concurrent operations.
+        unsafe{
+            self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0)?;
+            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)?;
+        }
+        self.drain_available()
+    }
+}
+impl Drop for H264Encoder{
+    fn drop(&mut self){
+        // SAFETY: transform remains alive within its runtime; discard pending input.
+        unsafe{
+            let _=self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);
+            let _=self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);
+        }
+    }
+}
+
+pub(crate) fn drain_transform(transform:&IMFTransform)->Result<Vec<(i64,Vec<u8>)>>{
+        let mut frames=Vec::new();
         for _ in 0..256{
             // SAFETY: configured synchronous transform, stream zero.
-            let info=unsafe{self.transform.GetOutputStreamInfo(0)?};
+            let info=unsafe{transform.GetOutputStreamInfo(0)?};
             let provides=info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 !=0;
             let sample=if provides{None}else{
-                if info.cbSize==0||info.cbSize>32*1024*1024{return Err(Error::from_hresult(E_FAIL))}
+                if info.cbSize>32*1024*1024{return Err(Error::from_hresult(E_FAIL))}
                 // SAFETY: initialized runtime and valid capacity/alignment mask.
                 Some(unsafe{
                     let sample=MFCreateSample()?;
-                    let buffer=MFCreateAlignedMemoryBuffer(info.cbSize,info.cbAlignment.saturating_sub(1))?;
+                    let buffer=MFCreateAlignedMemoryBuffer(info.cbSize.max(4096),info.cbAlignment.saturating_sub(1))?;
                     sample.AddBuffer(&buffer)?;
                     sample
                 })
@@ -93,7 +124,7 @@ impl H264Encoder {
             let mut status=0;
             // SAFETY: output array and status valid. Take ownership of both
             // manually-dropped COM references even when ProcessOutput fails.
-            let result=unsafe{self.transform.ProcessOutput(0,&mut data,&mut status)};
+            let result=unsafe{transform.ProcessOutput(0,&mut data,&mut status)};
             // SAFETY: each field is initialized and extracted exactly once.
             let (sample,events)=unsafe{(ManuallyDrop::take(&mut data[0].pSample),ManuallyDrop::take(&mut data[0].pEvents))};
             drop(events);
@@ -118,33 +149,10 @@ impl H264Encoder {
                 lock.unlock()?;
                 (time,bytes)
             };
-            if time<0{return Err(Error::from_hresult(E_FAIL))}
-            if let Some(access_unit)=self.packetizer.packetize(&bytes).map_err(|_|Error::from_hresult(E_FAIL))?{
-                frames.push(EncodedFrame{time_100ns:time,access_unit});
-            }
+            frames.push((time,bytes));
         }
         Err(Error::from_hresult(E_FAIL))
     }
-    /// End stream and drain delayed access units. Consume the session.
-    pub fn finish(mut self)->Result<Vec<EncodedFrame>>{
-        if self.failed{return Err(Error::from_hresult(E_FAIL))}
-        // SAFETY: initialized synchronous transform, no concurrent operations.
-        unsafe{
-            self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM,0)?;
-            self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN,0)?;
-        }
-        self.drain_available()
-    }
-}
-impl Drop for H264Encoder{
-    fn drop(&mut self){
-        // SAFETY: transform remains alive within its runtime; discard pending input.
-        unsafe{
-            let _=self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);
-            let _=self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests{
