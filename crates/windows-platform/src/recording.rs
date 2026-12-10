@@ -112,13 +112,13 @@ impl AudioSettings {
         }
         Ok(())
     }
-    fn boundary(self, frames: u64) -> Result<i64> {
+    pub(crate) fn boundary(self, frames: u64) -> Result<i64> {
         i64::try_from(u128::from(frames) * 10_000_000 / u128::from(self.sample_rate))
             .map_err(|_| Error::from_hresult(E_INVALIDARG))
     }
 }
 
-fn audio_type(settings: AudioSettings, encoded: bool) -> Result<IMFMediaType> {
+pub(crate) fn audio_type(settings: AudioSettings, encoded: bool) -> Result<IMFMediaType> {
     settings.validate()?;
     // SAFETY: MF initialized by recorder; valid attribute identifiers and values.
     unsafe {
