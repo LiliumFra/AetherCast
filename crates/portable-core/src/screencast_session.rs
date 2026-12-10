@@ -22,7 +22,7 @@ pub enum Stop {
 pub enum ResultPayload<'a> {
     Session(&'a str),
     Selected,
-    Started { stream_count: usize },
+    Started { node_ids: &'a [u32] },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,7 +40,7 @@ pub struct SessionGate {
     pending: Option<(Stage, String)>,
     created: Option<String>,
     selected: bool,
-    granted: bool,
+    nodes: Vec<u32>,
     stopped: bool,
 }
 
@@ -86,7 +86,7 @@ impl SessionGate {
             pending: None,
             created: None,
             selected: false,
-            granted: false,
+            nodes: Vec::new(),
             stopped: false,
         })
     }
@@ -95,7 +95,7 @@ impl SessionGate {
     pub fn arm(&mut self, stage: Stage, expected_request: &str) -> bool {
         if self.pending.is_some()
             || self.stopped
-            || self.granted
+            || !self.nodes.is_empty()
             || !valid_path(
                 expected_request,
                 "/org/freedesktop/portal/desktop/request/",
@@ -153,8 +153,20 @@ impl SessionGate {
                 self.selected = true;
                 Progress::SourcesSelected
             }
-            (Stage::Start, ResultPayload::Started { stream_count }) if stream_count > 0 => {
-                self.granted = true;
+            (Stage::Start, ResultPayload::Started { node_ids })
+                if !node_ids.is_empty() && node_ids.len() <= 64 =>
+            {
+                // 0 is the PipeWire core; u32::MAX is a wildcard, not a node.
+                // Avoid handing duplicate sources to the caller.
+                if node_ids
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| matches!(*id, 0 | u32::MAX) || node_ids[..i].contains(id))
+                {
+                    self.stopped = true;
+                    return Progress::Stopped(Stop::InvalidResult);
+                }
+                self.nodes.extend_from_slice(node_ids);
                 Progress::StreamsGranted
             }
             _ => {
@@ -169,7 +181,7 @@ impl SessionGate {
             return Progress::Ignored;
         }
         self.pending = None;
-        self.granted = false;
+        self.nodes.clear();
         self.stopped = true;
         Progress::Stopped(Stop::Closed)
     }
@@ -193,15 +205,37 @@ impl SessionGate {
         self.pending = None;
         self.created = None;
         self.selected = false;
-        self.granted = false;
+        self.nodes.clear();
         self.stopped = true;
         Progress::Stopped(Stop::PortalConnectionLost)
     }
 
     /// Grant gates a later OpenPipeWireRemote call; it does not prove capture.
     pub fn may_open_remote(&self) -> bool {
-        self.granted && !self.stopped
+        self.remote_grant().is_some()
     }
+
+    /// Borrow the current portal owner's capture target. Use the exact session,
+    /// unique owner and granted node IDs; never open an unrestricted remote.
+    /// The adapter must recheck ownership and stop active streams on closure
+    /// and disconnection. This describes the grant, not a connection or FD.
+    pub fn remote_grant(&self) -> Option<RemoteGrant<'_>> {
+        if self.stopped || self.nodes.is_empty() {
+            return None;
+        }
+        Some(RemoteGrant {
+            portal_owner: &self.portal_owner,
+            session: self.created.as_deref()?,
+            node_ids: &self.nodes,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemoteGrant<'a> {
+    pub portal_owner: &'a str,
+    pub session: &'a str,
+    pub node_ids: &'a [u32],
 }
 
 #[cfg(test)]
@@ -238,13 +272,13 @@ mod tests {
                 PORTAL,
                 SELECT,
                 0,
-                ResultPayload::Started { stream_count: 1 }
+                ResultPayload::Started { node_ids: &[21] }
             ),
             Progress::Ignored
         );
         assert!(!gate.may_open_remote());
         assert_eq!(
-            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
             Progress::StreamsGranted
         );
         assert!(gate.may_open_remote());
@@ -273,7 +307,7 @@ mod tests {
                     START,
                     status,
                     ResultPayload::Started {
-                        stream_count: count
+                        node_ids: &[21][..count]
                     }
                 ),
                 Progress::Stopped(why)
@@ -311,13 +345,13 @@ mod tests {
                 ":1.43",
                 START,
                 0,
-                ResultPayload::Started { stream_count: 1 }
+                ResultPayload::Started { node_ids: &[21] }
             ),
             Progress::Ignored
         );
         assert!(!gate.may_open_remote());
         assert_eq!(
-            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
             Progress::StreamsGranted
         );
         assert_eq!(gate.closed(":1.43", SESSION), Progress::Ignored);
@@ -343,7 +377,7 @@ mod tests {
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
-            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
             Progress::StreamsGranted
         );
         let service = "org.freedesktop.portal.Desktop";
@@ -378,9 +412,77 @@ mod tests {
             Progress::Stopped(Stop::PortalConnectionLost)
         );
         assert_eq!(
-            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
             Progress::Ignored
         );
         assert!(!gate.may_open_remote());
+    }
+}
+
+#[cfg(test)]
+mod stream_target_tests {
+    use super::*;
+
+    fn started(nodes: &[u32]) -> (SessionGate, Progress) {
+        let mut gate = SessionGate::new(":1.7", ":1.8").unwrap();
+        let request = |token| format!("/org/freedesktop/portal/desktop/request/1_7/{token}");
+        let session = "/org/freedesktop/portal/desktop/session/1_7/target";
+        for (stage, token, payload, expected) in [
+            (
+                Stage::CreateSession,
+                "create",
+                ResultPayload::Session(session),
+                Progress::SessionCreated,
+            ),
+            (
+                Stage::SelectSources,
+                "select",
+                ResultPayload::Selected,
+                Progress::SourcesSelected,
+            ),
+        ] {
+            let request = request(token);
+            assert!(gate.arm(stage, &request));
+            assert_eq!(gate.response(":1.8", &request, 0, payload), expected);
+            assert!(gate.remote_grant().is_none());
+        }
+        let request = request("start");
+        assert!(gate.arm(Stage::Start, &request));
+        let result = gate.response(
+            ":1.8",
+            &request,
+            0,
+            ResultPayload::Started { node_ids: nodes },
+        );
+        (gate, result)
+    }
+
+    #[test]
+    fn a_grant_preserves_portal_session_and_source_sequence() {
+        let (mut gate, result) = started(&[42, 7, 8]);
+        assert_eq!(result, Progress::StreamsGranted);
+        let grant = gate.remote_grant().unwrap();
+        assert_eq!(grant.portal_owner, ":1.8");
+        assert_eq!(
+            grant.session,
+            "/org/freedesktop/portal/desktop/session/1_7/target"
+        );
+        assert_eq!(grant.node_ids, &[42, 7, 8]);
+        let session = grant.session.to_owned();
+        assert_eq!(
+            gate.closed(":1.8", &session),
+            Progress::Stopped(Stop::Closed)
+        );
+        assert!(gate.remote_grant().is_none());
+    }
+
+    #[test]
+    fn invalid_or_excessive_node_lists_never_grant() {
+        let too_many: Vec<_> = (1..=65).collect();
+        for invalid in [&[][..], &[0], &[u32::MAX], &[21, 21], &too_many] {
+            let (gate, result) = started(invalid);
+            assert_eq!(result, Progress::Stopped(Stop::InvalidResult));
+            assert!(gate.remote_grant().is_none());
+        }
     }
 }
