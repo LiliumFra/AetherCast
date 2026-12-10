@@ -291,3 +291,24 @@ cargo run --locked -p aethercast-windows-platform --example stream_file -- input
 ```
 
 También se corrigieron los campos de color ausentes en VideoFormat, se excluyó el proceso propio del listado de ventanas y se limitó la copia WGC a ContentSize para no copiar píxeles indefinidos del pool. Referencia: [Microsoft WGC](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture), [windows-rs 0.62.2 CopySubresourceRegion](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/struct.ID3D11DeviceContext.html). Los cambios están pendientes de compilación y pruebas; Actions sigue manual.
+
+## Phase 13: Windows UI integration branch (experimental)
+
+This branch starts from AetherCast main at 7cdb30d and does not import or replace the community fork. The architecture was informed by the inspected GPL-3.0 community port at [jonathanmanchego/midulive@c2d4ad9](https://github.com/jonathanmanchego/midulive/tree/c2d4ad9bbf133b62d1d7cf4514d1055cde09fbef), especially its DirectWrite/Direct2D/WIC text rasterizer and GPUI initialization. New source code retains the original license and explicitly documents the reference.
+
+- `overlay.rs` renders bounded Unicode text with DirectWrite and a software Direct2D/WIC render target. It converts premultiplied BGRA into straight-alpha BGRA for the existing CPU compositor. It also decodes the first frame of a selected existing image file into straight-alpha BGRA via WIC. Text wrapping and clipping use the fixed output rectangle; no animated images, EXIF orientation or ICC color management.
+- `stream_test_pattern.rs` includes a native text layer. `record_scene.rs` combines an explicit image and text into a 1280×720 SDR MP4 locally. Two native tests cover text transparency/composition and WIC decoding of an exactly specified generated BMP, with temporary files cleaned up.
+- `studio_ui.rs` is an opt-in GPUI capability inspector. It counts adapters, monitors, audio endpoints, cameras and registered H.264/HEVC/AV1 MFTs; refresh work is scheduled on the background executor rather than blocking the UI thread or initializing a new MTA on its STA thread. No devices are activated or captured, no stream/recording starts, and errors remain visible. The existing gpui-kit 0.10.0 dependency is reused as an optional feature. The window includes the original required attribution. It is not the production scene editor or a replacement for the macOS application.
+- `graphics.rs` exposes explicit video-capable creation with D3D11_CREATE_DEVICE_VIDEO_SUPPORT for GPU composition and hardware WGC encoding. Ordinary capture and WARP creation keep their original flags. Failure to request the video-capable device is explicit; no implicit software substitution.
+
+On a Windows system with the MSVC toolchain, run from this branch:
+
+```powershell
+cargo run --locked -p aethercast-windows-platform --features studio-ui --example studio_ui
+cargo run --locked -p aethercast-windows-platform --example record_scene -- image.png scene.mp4 "AetherCast" 3
+cargo test --locked -p aethercast-windows-platform overlay::tests
+```
+
+The manual workflow now includes compilation of the optional studio example without opening it. No workflow has been dispatched; no new Rust code has been compiled here. Cargo is unavailable locally and GitHub DNS resolution fails. The lockfile addition is hand-edited and must be verified with Cargo. No hardware, UI or runtime performance is certified. The community fork remains read-only; main and upstream/windows-backend are unchanged until the integration branch is validated. WebView2, Windows ML, production scene editor, full GPUI engine integration, branded installer and independent release remain pending.
+
+References: [WIC and Direct2D alpha formats](https://learn.microsoft.com/en-us/windows/win32/direct2d/supported-pixel-formats-and-alpha-modes), [DirectWrite factory](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/DirectWrite/struct.IDWriteFactory.html), [D3D11 device flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_create_device_flag), [MF DXGI device manager](https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nn-mfobjects-imfdxgidevicemanager).
