@@ -26,7 +26,20 @@ The original monotonic frame-grid calculation is now in `src/timing.rs`, shared 
 
 ## CI findings
 
-The initial Linux build reached Rust compilation with `--locked`, then failed because `trf!` was outside macro scope in the new crate. The crate now imports its localization module with `#[macro_use]`, matching the original application. The fix and timing changes are awaiting CI verification. See [initial failed job](https://github.com/LiliumFra/AetherCast/actions/runs/48460359557/job/148858869284).
+The initial Linux build reached Rust compilation with `--locked`, then failed because `trf!` was outside macro scope in the new crate. The crate now imports its localization module with `#[macro_use]`, matching the original application. The macro fix passed the portable suite on Windows, Linux and macOS in run 48460600497. The timing changes passed Linux in run 48460864788; the other jobs were pending at inspection. See [initial failed job](https://github.com/LiliumFra/AetherCast/actions/runs/48460359557/job/148858869284).
+
+## Phase 2: native Windows GPU discovery
+
+`crates/windows-platform` is an isolated Windows-only FFI boundary using the existing locked `windows` 0.62.2 dependency. DXGI enumerates actual adapters and their vendor/device IDs, LUID, dedicated VRAM, shared memory and software flag. D3D11 probes the feature level of each explicit adapter; individual failures are reported rather than silently choosing another GPU. The probe does not establish hardware encoder or capture availability.
+
+On Windows, run:
+
+```powershell
+cargo test --locked -p aethercast-windows-platform
+cargo run --locked -p aethercast-windows-platform --example gpu_probe
+```
+
+The Windows CI job runs both commands. Compilation and physical GPU verification of this new module are pending. See [DXGI enumeration](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory1-enumadapters1) and [windows-rs D3D11 bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/fn.D3D11CreateDevice.html).
 
 ## Backend backlog (not implemented)
 
