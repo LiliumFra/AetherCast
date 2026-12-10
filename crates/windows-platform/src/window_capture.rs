@@ -40,7 +40,9 @@ impl WindowCapture{
         let item:GraphicsCaptureItem=unsafe{interop.CreateForWindow(HWND(selected.handle as *mut _))?};
         let size=item.Size()?;
         if size.Width<=0||size.Height<=0{return Err(Error::from_hresult(E_INVALIDARG))}
-        let multithread:windows::Win32::Graphics::Direct3D11::ID3D11Multithread=graphics.device.cast()?;
+        // SAFETY: live device returns its owned immediate context.
+        let context=unsafe{graphics.device.GetImmediateContext()?};
+        let multithread:windows::Win32::Graphics::Direct3D11::ID3D11Multithread=context.cast()?;
         // SAFETY: enable serialization for the WGC worker and our D3D context.
         unsafe{multithread.SetMultithreadProtected(true);}
         let dxgi:IDXGIDevice=graphics.device.cast()?;
@@ -48,8 +50,6 @@ impl WindowCapture{
         let device:IDirect3DDevice=unsafe{CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?}.cast()?;
         let pool=Direct3D11CaptureFramePool::CreateFreeThreaded(&device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
         let session=pool.CreateCaptureSession(&item)?;
-        // SAFETY: context is private to the opening thread.
-        let context=unsafe{graphics.device.GetImmediateContext()?};
         let closed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag=closed.clone();
         let close_token=item.Closed(&windows::Foundation::TypedEventHandler::<GraphicsCaptureItem,windows::core::IInspectable>::new(move|_,_|{
