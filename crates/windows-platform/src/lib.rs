@@ -9,6 +9,7 @@ pub mod clock;
 pub mod graphics;
 pub mod recording;
 pub mod encoder;
+pub mod stream;
 #[path = "../../../src/avc.rs"]
 pub mod avc;
 #[path = "../../../src/pixel_conversion.rs"]
