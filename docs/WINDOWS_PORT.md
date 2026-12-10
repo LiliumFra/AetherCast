@@ -126,13 +126,30 @@ Both inherited workflows use `workflow_dispatch` only. Do not start or rerun Act
 
 References: [staging texture usage](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_usage), [Map binding 0.62.2](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Graphics/Direct3D11/struct.ID3D11DeviceContext.html), [AAC encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/aac-encoder), [WAVEFORMATEXTENSIBLE](https://learn.microsoft.com/en-us/windows/win32/api/mmreg/ns-mmreg-waveformatextensible).
 
+## Phase 8: elementary H.264 and local RTMP publishing (experimental)
+
+The synchronous Microsoft software H.264 MFT in `encoder.rs` accepts tightly packed NV12 and emits encoded access units without an MP4 intermediary. It requests baseline profile to avoid B-frame reordering; output timestamps are in 100 ns units. The implementation drains output, propagates transform errors, releases COM events and buffers, and requires session recreation after terminal errors or unsupported format changes. It does not select asynchronous hardware MFTs.
+
+`src/avc.rs` handles Annex B start codes, one baseline SPS/PPS pair, avcC construction, four-byte NAL length prefixes, IDR gating on initial/configuration changes and bounded input sizes. The packetizer is deliberately not a general AVC parser for arbitrary profiles, parameter-set IDs or reordered pictures.
+
+`stream.rs` reuses the original portable FLV and RTMP implementations. It publishes AVC configuration before the corresponding IDR, validates monotonic timestamps and FLV limits, flushes packets and polls server control messages. It is video-only, synchronous and has no adaptive bitrate, audio publishing, automatic reconnect or multistream orchestration yet. Network and encoder failures propagate rather than silently retrying partially sent frames.
+
+```powershell
+# On Windows, with a separately configured RTMP server on localhost:
+cargo run --locked -p aethercast-windows-platform --example stream_test_pattern -- 10 1935
+```
+
+The example sends only synthetic video to 127.0.0.1; no desktop or microphone access, external destination, or real account credentials. It requires explicit invocation. Tests cover the AVC configuration/IDR contract and native elementary encoder output count and timestamps. The new code and tests are uncompiled; no remote Actions were launched. Playback, sustained streaming, AAC, actual monitor capture into RTMP and hardware acceleration remain unverified.
+
+References: [H.264 MFT](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder), [MFT processing model](https://learn.microsoft.com/en-us/windows/win32/medfound/basic-mft-processing-model), [Annex B sequence header](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-mt-mpeg-sequence-header-attribute), [windows-rs 0.62.2 IMFTransform](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFTransform.html).
+
 ## Backend backlog (not implemented)
 
 - Audit all direct platform/framework calls in engine, UI, configuration and selftest. Record contracts, resource lifetimes, frame layout and timing assumptions.
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
 - Validate WASAPI capture/loopback on physical devices; implement mixer, adaptive resampling, event-driven capture, clock drift correction and recovery.
-- Validate integrated H.264/AAC MP4; implement D3D11/NV12 surface interop, H.264/AAC elementary-stream output for RTMP, HEVC and hardware encoder selection.
+- Validate integrated H.264/AAC MP4 and elementary H.264 publishing; implement D3D11/NV12 surface interop, AAC elementary-stream output for RTMP, HEVC and hardware encoder selection.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
