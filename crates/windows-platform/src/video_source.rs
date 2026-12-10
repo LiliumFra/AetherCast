@@ -27,6 +27,13 @@ fn attributes(capacity:u32)->Result<IMFAttributes>{
     unsafe{MFCreateAttributes(&mut attrs,capacity)?}
     attrs.ok_or_else(||Error::from_hresult(E_POINTER))
 }
+fn reader_attributes()->Result<IMFAttributes>{
+    let attrs=attributes(1)?;
+    // SAFETY: owned attributes. Allow MF's video processor to negotiate
+    // supported native camera/decoder formats into NV12.
+    unsafe{attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,1)?;}
+    Ok(attrs)
+}
 fn camera_attributes()->Result<IMFAttributes>{
     let attrs=attributes(2)?;
     // SAFETY: owned attributes and valid keys.
@@ -100,7 +107,7 @@ impl VideoSource{
             MFCreateDeviceSource(&attrs)?
         });
         // SAFETY: live owned media source, synchronous reader.
-        let reader=unsafe{MFCreateSourceReaderFromMediaSource(&source.0,None::<&IMFAttributes>)?};
+        let reader=unsafe{MFCreateSourceReaderFromMediaSource(&source.0,&reader_attributes()?)?};
         Self::configure(reader,Some(source),runtime)
     }
     /// Explicit filesystem file, no URL source resolver or implicit network URL.
@@ -113,13 +120,13 @@ impl VideoSource{
         // SAFETY: terminated local filesystem path, read-only existing file.
         let reader=unsafe{
             let stream=MFCreateFile(MF_ACCESSMODE_READ,MF_OPENMODE_FAIL_IF_NOT_EXIST,MF_FILEFLAGS_NONE,PCWSTR(wide.as_ptr()))?;
-            MFCreateSourceReaderFromByteStream(&stream,None::<&IMFAttributes>)?
+            MFCreateSourceReaderFromByteStream(&stream,&reader_attributes()?)?
         };
         Self::configure(reader,None,runtime)
     }
     fn configure(reader:IMFSourceReader,source:Option<Source>,runtime:MediaRuntime)->Result<Self>{
         // Put resources in final drop order before any fallible configuration.
-        let mut this=Self{reader,_source:source,format:VideoFormat{width:0,height:0,fps_numerator:0,fps_denominator:0,stride:0},ended:false,_runtime:runtime};
+        let mut this=Self{reader,_source:source,format:VideoFormat{width:0,height:0,fps_numerator:0,fps_denominator:0,stride:0,yuv_matrix:None,nominal_range:None},ended:false,_runtime:runtime};
         // SAFETY: owned synchronous reader; explicitly disable all other tracks.
         unsafe{
             this.reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32,false)?;
@@ -144,7 +151,7 @@ impl VideoSource{
             if !(2..=7680).contains(&width)||!(2..=4320).contains(&height)||width%2!=0||height%2!=0||stride<width||stride>32768{
                 return Err(Error::from_hresult(E_INVALIDARG))
             }
-            Ok(VideoFormat{width,height,fps_numerator:(rate>>32) as u32,fps_denominator:rate as u32,stride})
+            Ok(VideoFormat{width,height,fps_numerator:(rate>>32) as u32,fps_denominator:rate as u32,stride,yuv_matrix:media.GetUINT32(&MF_MT_YUV_MATRIX).ok(),nominal_range:media.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).ok()})
         }
     }
     pub fn format(&self)->VideoFormat{self.format}
