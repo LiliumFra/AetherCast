@@ -43,7 +43,7 @@ impl AacEncoder {
             let mut user=vec![0;size as usize];
             let mut actual=0;
             output.GetBlob(&MF_MT_USER_DATA,&mut user,Some(&mut actual))?;
-            // H EAACWAVEINFO extension is 12 bytes, followed by ASC.
+            // HEAACWAVEINFO extension is 12 bytes, followed by ASC.
             if actual!=14 || user[12..14]!=config {return Err(Error::from_hresult(E_FAIL))}
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
