@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! ScreenCast response sequencing only. The caller must authenticate the
-//! desktop portal bus sender and install match rules before sending requests.
+//! ScreenCast response sequencing and connection identity checks. The adapter
+//! must supply the bus-assigned sender, not a value from the signal body.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
@@ -33,8 +33,9 @@ pub enum Progress {
     Stopped(Stop),
 }
 
-#[derive(Default)]
 pub struct SessionGate {
+    client_component: String,
+    portal_owner: String,
     pending: Option<(Stage, String)>,
     created: Option<String>,
     selected: bool,
@@ -42,24 +43,63 @@ pub struct SessionGate {
     stopped: bool,
 }
 
-fn valid_path(path: &str, namespace: &str) -> bool {
+fn object_component(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn unique_name(name: &str) -> Option<&str> {
+    let body = name.strip_prefix(':')?;
+    (name.len() <= 255
+        && body.contains('.')
+        && body.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        }))
+    .then_some(body)
+}
+
+fn valid_path(path: &str, namespace: &str, client_component: &str) -> bool {
     let Some(suffix) = path.strip_prefix(namespace) else {
         return false;
     };
     path.len() <= 256
-        && suffix.split('/').count() == 2
-        && suffix.split('/').all(|part| {
-            !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        })
+        && suffix
+            .split_once('/')
+            .is_some_and(|(owner, token)| owner == client_component && object_component(token))
 }
 
 impl SessionGate {
+    /// Use only the unique names from the connection and GetNameOwner on the same bus.
+    /// Start a new gate after disconnect or a portal owner change; never transfer a grant.
+    pub fn new(client_name: &str, portal_owner: &str) -> Option<Self> {
+        let client_component = unique_name(client_name)?.replace('.', "_");
+        unique_name(portal_owner)?;
+        if client_name == portal_owner || !object_component(&client_component) {
+            return None;
+        }
+        Some(Self {
+            client_component,
+            portal_owner: portal_owner.to_owned(),
+            pending: None,
+            created: None,
+            selected: false,
+            granted: false,
+            stopped: false,
+        })
+    }
+
     /// A new gate must be created for a new user-initiated capture attempt.
     pub fn arm(&mut self, stage: Stage, expected_request: &str) -> bool {
         if self.pending.is_some()
             || self.stopped
             || self.granted
-            || !valid_path(expected_request, "/org/freedesktop/portal/desktop/request/")
+            || !valid_path(
+                expected_request,
+                "/org/freedesktop/portal/desktop/request/",
+                &self.client_component,
+            )
         {
             return false;
         }
@@ -74,7 +114,16 @@ impl SessionGate {
         correct
     }
 
-    pub fn response(&mut self, request: &str, status: u32, payload: ResultPayload<'_>) -> Progress {
+    pub fn response(
+        &mut self,
+        sender: &str,
+        request: &str,
+        status: u32,
+        payload: ResultPayload<'_>,
+    ) -> Progress {
+        if sender != self.portal_owner {
+            return Progress::Ignored;
+        }
         let Some((stage, _)) = self.pending.as_ref().filter(|(_, path)| path == request) else {
             return Progress::Ignored;
         };
@@ -90,7 +139,11 @@ impl SessionGate {
         }
         match (stage, payload) {
             (Stage::CreateSession, ResultPayload::Session(path))
-                if valid_path(path, "/org/freedesktop/portal/desktop/session/") =>
+                if valid_path(
+                    path,
+                    "/org/freedesktop/portal/desktop/session/",
+                    &self.client_component,
+                ) =>
             {
                 self.created = Some(path.to_owned());
                 Progress::SessionCreated
@@ -110,8 +163,8 @@ impl SessionGate {
         }
     }
 
-    pub fn closed(&mut self, session: &str) -> Progress {
-        if self.created.as_deref() != Some(session) {
+    pub fn closed(&mut self, sender: &str, session: &str) -> Progress {
+        if sender != self.portal_owner || self.created.as_deref() != Some(session) {
             return Progress::Ignored;
         }
         self.pending = None;
@@ -129,6 +182,7 @@ impl SessionGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PORTAL: &str = ":1.42";
     const CREATE: &str = "/org/freedesktop/portal/desktop/request/1_9/create";
     const SELECT: &str = "/org/freedesktop/portal/desktop/request/1_9/select";
     const START: &str = "/org/freedesktop/portal/desktop/request/1_9/start";
@@ -137,36 +191,44 @@ mod tests {
     fn selected(gate: &mut SessionGate) {
         assert!(gate.arm(Stage::CreateSession, CREATE));
         assert_eq!(
-            gate.response(CREATE, 0, ResultPayload::Session(SESSION)),
+            gate.response(PORTAL, CREATE, 0, ResultPayload::Session(SESSION)),
             Progress::SessionCreated
         );
         assert!(gate.arm(Stage::SelectSources, SELECT));
         assert_eq!(
-            gate.response(SELECT, 0, ResultPayload::Selected),
+            gate.response(PORTAL, SELECT, 0, ResultPayload::Selected),
             Progress::SourcesSelected
         );
     }
 
     #[test]
     fn unrelated_duplicate_and_wrong_sequence_signals_do_not_grant() {
-        let mut gate = SessionGate::default();
+        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
         assert!(!gate.arm(Stage::Start, START));
         selected(&mut gate);
         assert!(!gate.arm(Stage::SelectSources, SELECT));
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
-            gate.response(SELECT, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(
+                PORTAL,
+                SELECT,
+                0,
+                ResultPayload::Started { stream_count: 1 }
+            ),
             Progress::Ignored
         );
         assert!(!gate.may_open_remote());
         assert_eq!(
-            gate.response(START, 0, ResultPayload::Started { stream_count: 1 }),
+            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
             Progress::StreamsGranted
         );
         assert!(gate.may_open_remote());
-        assert_eq!(gate.closed("/another/session"), Progress::Ignored);
+        assert_eq!(gate.closed(PORTAL, "/another/session"), Progress::Ignored);
         assert!(gate.may_open_remote());
-        assert_eq!(gate.closed(SESSION), Progress::Stopped(Stop::Closed));
+        assert_eq!(
+            gate.closed(PORTAL, SESSION),
+            Progress::Stopped(Stop::Closed)
+        );
         assert!(!gate.may_open_remote());
     }
 
@@ -177,11 +239,12 @@ mod tests {
             (2, 1, Stop::Rejected),
             (0, 0, Stop::InvalidResult),
         ] {
-            let mut gate = SessionGate::default();
+            let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
             selected(&mut gate);
             assert!(gate.arm(Stage::Start, START));
             assert_eq!(
                 gate.response(
+                    PORTAL,
                     START,
                     status,
                     ResultPayload::Started {
@@ -193,5 +256,60 @@ mod tests {
             assert!(!gate.may_open_remote());
             assert!(!gate.arm(Stage::CreateSession, CREATE));
         }
+    }
+    #[test]
+    fn binds_signals_to_portal_owner_and_paths_to_client() {
+        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        assert!(!gate.arm(
+            Stage::CreateSession,
+            "/org/freedesktop/portal/desktop/request/1_8/create"
+        ));
+        assert!(gate.arm(Stage::CreateSession, CREATE));
+        assert_eq!(
+            gate.response(":1.43", CREATE, 0, ResultPayload::Session(SESSION)),
+            Progress::Ignored
+        );
+        assert_eq!(
+            gate.response(
+                PORTAL,
+                CREATE,
+                0,
+                ResultPayload::Session("/org/freedesktop/portal/desktop/session/1_8/stream")
+            ),
+            Progress::Stopped(Stop::InvalidResult)
+        );
+        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        selected(&mut gate);
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(
+            gate.response(
+                ":1.43",
+                START,
+                0,
+                ResultPayload::Started { stream_count: 1 }
+            ),
+            Progress::Ignored
+        );
+        assert!(!gate.may_open_remote());
+        assert_eq!(
+            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            Progress::StreamsGranted
+        );
+        assert_eq!(gate.closed(":1.43", SESSION), Progress::Ignored);
+        assert!(gate.may_open_remote());
+    }
+
+    #[test]
+    fn rejects_non_unique_or_malformed_connection_names() {
+        for name in [
+            "org.freedesktop.portal.Desktop",
+            ":",
+            ":1..9",
+            ":1/9.8",
+            ":1.9",
+        ] {
+            assert!(SessionGate::new(":1.9", name).is_none());
+        }
+        assert!(SessionGate::new(":1.9", PORTAL).is_some());
     }
 }
