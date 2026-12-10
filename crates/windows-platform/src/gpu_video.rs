@@ -18,7 +18,7 @@ pub struct GpuCompositor{
 }
 impl GpuCompositor{
     pub fn open(luid:u64)->Result<Self>{
-        let graphics=GraphicsDevice::open(luid)?;
+        let graphics=GraphicsDevice::open_video(luid)?;
         // SAFETY: owned device and private context.
         let context=unsafe{graphics.device.GetImmediateContext()?};
         Ok(Self{context,graphics,_thread:Default::default()})
