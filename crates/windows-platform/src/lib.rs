@@ -12,6 +12,7 @@ pub mod windows_list;
 pub mod window_capture;
 pub mod gpu_video;
 pub mod hardware_encoder;
+pub mod video_source;
 pub mod live_mix;
 pub mod reconnect;
 pub mod graphics;
