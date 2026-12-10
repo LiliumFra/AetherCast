@@ -6,6 +6,7 @@
 
 pub mod aac;
 pub mod audio;
+pub mod overlay;
 pub mod clock;
 pub mod codec_probe;
 pub mod windows_list;
