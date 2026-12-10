@@ -196,7 +196,7 @@ mod tests{
     #[test]
     fn recorded_file_decodes_through_production_source(){
         let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir=std::env::temp_dir().join(format!("aethercast-source-{}-{stamp}",std::process::id()));
+        let dir=std::env::temp_dir().join(format!("midulive-source-{}-{stamp}",std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
