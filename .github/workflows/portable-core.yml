@@ -36,6 +36,9 @@ jobs:
       - name: Enumerate desktop outputs (no capture)
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example desktop_capture
+      - name: Enumerate audio endpoints (no recording)
+        if: runner.os == 'Windows'
+        run: cargo run --locked -p aethercast-windows-platform --example audio_capture
   macos-regression:
     runs-on: macos-15
     timeout-minutes: 60
