@@ -197,4 +197,61 @@ mod tests {
             assert!((VideoSettings { width,height,fps,..settings }).frame_bytes().is_err());
         }
     }
+
+    #[test]
+    fn native_h264_mp4_round_trip_decodes_all_frames() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aethercast-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("round-trip.mp4");
+        let settings = VideoSettings { width: 320, height: 240, fps: 30, bitrate: 500_000, allow_hardware: false };
+        let mut frame = vec![128; settings.frame_bytes().unwrap() as usize];
+        let mut recorder = Mp4Recorder::create(&path, settings).expect("initialize H264 sink writer");
+        assert!(recorder.write_nv12(&[]).is_err());
+        assert_eq!(recorder.frames_written(), 0);
+        for i in 0..30u8 {
+            frame[..320 * 240].fill(32 + i * 4);
+            recorder.write_nv12(&frame).expect("encode frame");
+        }
+        assert_eq!(recorder.frames_written(), 30);
+        recorder.finish().expect("finalize MP4");
+
+        let _runtime = MediaRuntime::new().unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: MF is initialized; path and output slots are valid and
+        // reader and all returned samples drop before runtime shutdown.
+        unsafe {
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None::<&IMFAttributes>).unwrap();
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let native = reader.GetNativeMediaType(stream, 0).unwrap();
+            assert_eq!(native.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_H264);
+            let decoded = MFCreateMediaType().unwrap();
+            decoded.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            decoded.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+            reader.SetCurrentMediaType(stream, None, &decoded).unwrap();
+            let mut count = 0;
+            let mut eos = false;
+            for _ in 0..128 {
+                let mut flags = 0;
+                let mut sample = None;
+                reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+                assert_eq!(flags & MF_SOURCE_READERF_ERROR.0 as u32, 0);
+                if let Some(sample) = sample {
+                    assert!(sample.GetTotalLength().unwrap() >= settings.frame_bytes().unwrap());
+                    count += 1;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    eos = true;
+                    break;
+                }
+            }
+            assert!(eos, "reader did not reach end of stream");
+            assert_eq!(count, 30, "decoded frame count");
+        }
+    }
 }
