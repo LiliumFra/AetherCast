@@ -35,6 +35,9 @@ jobs:
       - name: Compile integrated recording diagnostic (no recording)
         if: runner.os == 'Windows'
         run: cargo build --locked -p aethercast-windows-platform --examples
+      - name: Enumerate registered hardware codec candidates
+        if: runner.os == 'Windows'
+        run: cargo run --locked -p aethercast-windows-platform --example capabilities
       - name: Enumerate audio endpoints (no recording)
         if: runner.os == 'Windows'
         run: cargo run --locked -p aethercast-windows-platform --example audio_capture
