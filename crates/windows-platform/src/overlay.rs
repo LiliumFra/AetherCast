@@ -112,4 +112,32 @@ mod tests{
         assert!(out.chunks_exact(4).any(|p|p[2]>200&&p[3]==255));
         assert!(text("x",0,64,30.0,false,0,None).is_err());
     }
+
+    #[test]
+    fn wic_reads_exact_bgra_pixels_from_explicit_bmp(){
+        let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("aethercast-overlay-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+        let _cleanup=Cleanup(dir.clone());
+        let path=dir.join("two-pixels.bmp");
+        // A 24-bit bottom-up BMP, two pixels, two bytes of row padding.
+        let mut bmp=vec![0u8;62];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&62u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&8u32.to_le_bytes());
+        bmp[54..62].copy_from_slice(&[0,0,255,255,0,0,0,0]);
+        std::fs::write(&path,bmp).unwrap();
+        let overlay=image(&path).unwrap();
+        assert_eq!(overlay.dimensions(),(2,1));
+        assert_eq!(overlay.pixels(),&[0,0,255,255,255,0,0,255]);
+        assert!(image(&dir.join("missing.bmp")).is_err());
+    }
 }
