@@ -2,7 +2,7 @@
 //! Explicit single-window GPU H264 publishing to a local RTMP server.
 #[cfg(windows)]
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    use aethercast_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},recording::VideoSettings,stream::VideoPublisher,window_capture::WindowCapture,windows_list::windows};
+    use midulive_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},recording::VideoSettings,stream::VideoPublisher,window_capture::WindowCapture,windows_list::windows};
     use std::time::{Duration,Instant};
     let args:Vec<_>=std::env::args().skip(1).collect();
     let devices=adapters()?;
@@ -36,7 +36,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let first=capture.latest_gpu_nv12()?;
     let (width,height)=first.dimensions();
     let settings=VideoSettings{width,height,fps:30,bitrate:6_000_000,allow_hardware:true};
-    let mut publisher=VideoPublisher::connect_hardware(&format!("rtmp://127.0.0.1:{port}/live"),"aethercast-window-hardware",settings,clsid,Some(&first),None)?;
+    let mut publisher=VideoPublisher::connect_hardware(&format!("rtmp://127.0.0.1:{port}/live"),"midulive-window-hardware",settings,clsid,Some(&first),None)?;
     let start=Instant::now();
     let count=u64::from(seconds)*30;
     for i in 0..count{
