@@ -54,7 +54,7 @@ This diagnostic enumerates graphics adapters and probes Direct3D 11; it is not t
 cargo run --locked -p aethercast-windows-platform --example record_desktop
 ```
 
-An experimental software H.264 elementary encoder and video-only RTMP publisher are also present; the local synthetic stream diagnostic requires an explicitly started local RTMP server. No integrated streaming test has run yet. See the [port guide](docs/WINDOWS_PORT.md) for opt-in recording and streaming commands and limitations. GitHub Actions is manual-only during implementation; no release is enabled.
+Experimental software H.264/AAC elementary encoders and an audiovisual RTMP publisher are also present. Local synthetic and opt-in desktop stream diagnostics require a separately started local RTMP server. No integrated streaming test has run yet. See the [port guide](docs/WINDOWS_PORT.md) for opt-in recording and streaming commands and limitations. GitHub Actions is manual-only during implementation; no release is enabled.
 
 ## Contributing
 
