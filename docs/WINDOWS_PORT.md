@@ -132,16 +132,35 @@ The synchronous Microsoft software H.264 MFT in `encoder.rs` accepts tightly pac
 
 `src/avc.rs` handles Annex B start codes, one baseline SPS/PPS pair, avcC construction, four-byte NAL length prefixes, IDR gating on initial/configuration changes and bounded input sizes. The packetizer is deliberately not a general AVC parser for arbitrary profiles, parameter-set IDs or reordered pictures.
 
-`stream.rs` reuses the original portable FLV and RTMP implementations. It publishes AVC configuration before the corresponding IDR, validates monotonic timestamps and FLV limits, flushes packets and polls server control messages. It is video-only, synchronous and has no adaptive bitrate, audio publishing, automatic reconnect or multistream orchestration yet. Network and encoder failures propagate rather than silently retrying partially sent frames.
+`stream.rs` reuses the original portable FLV and RTMP implementations. It publishes AVC configuration before the corresponding IDR, validates monotonic timestamps and FLV limits, flushes packets and polls server control messages. The original Phase 8 path was video-only; Phase 9 adds AAC. Publishing remains synchronous with no adaptive bitrate, automatic reconnect or multistream orchestration. Network and encoder failures propagate rather than silently retrying partially sent frames.
 
 ```powershell
 # On Windows, with a separately configured RTMP server on localhost:
 cargo run --locked -p aethercast-windows-platform --example stream_test_pattern -- 10 1935
 ```
 
-The example sends only synthetic video to 127.0.0.1; no desktop or microphone access, external destination, or real account credentials. It requires explicit invocation. Tests cover the AVC configuration/IDR contract and native elementary encoder output count and timestamps. The new code and tests are uncompiled; no remote Actions were launched. Playback, sustained streaming, AAC, actual monitor capture into RTMP and hardware acceleration remain unverified.
+The example now sends only synthetic video and a generated 440 Hz tone to 127.0.0.1; no desktop or microphone access, external destination, or real account credentials. It requires explicit invocation. Tests cover the AVC configuration/IDR contract and native elementary encoder output count and timestamps. The new code and tests are uncompiled; no remote Actions were launched. Playback, sustained streaming, AAC, actual monitor capture into RTMP and hardware acceleration remain unverified.
 
 References: [H.264 MFT](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder), [MFT processing model](https://learn.microsoft.com/en-us/windows/win32/medfound/basic-mft-processing-model), [Annex B sequence header](https://learn.microsoft.com/en-us/windows/win32/medfound/mf-mt-mpeg-sequence-header-attribute), [windows-rs 0.62.2 IMFTransform](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFTransform.html).
+
+## Phase 9: elementary AAC and desktop RTMP integration (experimental)
+
+- `aac.rs` creates the native synchronous AAC-LC MFT (AACMFTEncoder). PCM16 stereo chunks at 44.1/48 kHz are buffered into 1024-frame blocks; the final block may be padded, and delayed packets are drained. The output media type's HEAACWAVEINFO extension and AudioSpecificConfig must match the selected two-byte LC configuration. No ADTS wrapper is written.
+- `stream.rs` adds optional audio to the original video publisher without changing the video-only constructor. It sends AAC configuration before the first compressed audio frame, checks monotonic timestamps independently per track, and terminates the session on errors. No inter-track reordering buffer or AAC priming compensation yet.
+- `src/audio_timeline.rs` provides a common checked QPC-to-sample clipping function for recording and streaming; tests cover preroll, overlapping packets, session end and extreme timestamps.
+- `stream_desktop.rs` explicitly selects a monitor and optional stereo endpoint, reuses DXGI, NV12 conversion, WASAPI and QPC, and publishes only to localhost. It stops on resolution changes or excessive lag. The existing synthetic pattern diagnostic now publishes both H.264 and AAC.
+
+```powershell
+# Enumerate monitors and endpoints without transmitting:
+cargo run --locked -p aethercast-windows-platform --example stream_desktop
+# Start a separate local RTMP server first, then explicitly select devices:
+cargo run --locked -p aethercast-windows-platform --example stream_desktop -- 0 10 1935
+cargo run --locked -p aethercast-windows-platform --example stream_desktop -- 0 10 1935 0
+```
+
+The stream path currently accepts only stereo 44.1/48 kHz audio, SDR nonrotated monitors, one audio source and software encoding. The diagnostic does not connect to remote destinations. The live path is synchronous and may fall behind on high resolutions or slow networks. Device recovery, interleaving/jitter control, AAC priming, audio drift correction, adaptive resampling, mixing, hardware encoding and physical playback verification remain pending. No new code has been compiled or executed. Both workflows remain manual.
+
+References: [Microsoft AAC encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/aac-encoder), [windows-rs 0.62.2 AACMFTEncoder](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/constant.AACMFTEncoder.html), [IMFTransform](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFTransform.html).
 
 ## Backend backlog (not implemented)
 
@@ -149,7 +168,7 @@ References: [H.264 MFT](https://learn.microsoft.com/en-us/windows/win32/medfound
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
 - Validate WASAPI capture/loopback on physical devices; implement mixer, adaptive resampling, event-driven capture, clock drift correction and recovery.
-- Validate integrated H.264/AAC MP4 and elementary H.264 publishing; implement D3D11/NV12 surface interop, AAC elementary-stream output for RTMP, HEVC and hardware encoder selection.
+- Validate integrated H.264/AAC MP4 and RTMP publishing; implement inter-track buffering, encoder priming handling, D3D11/NV12 surface interop, HEVC and hardware encoder selection.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
