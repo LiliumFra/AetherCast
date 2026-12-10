@@ -7,6 +7,7 @@
 pub mod audio;
 pub mod clock;
 pub mod graphics;
+pub mod recording;
 pub use graphics::{BgraTexture, GraphicsDevice};
 
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
