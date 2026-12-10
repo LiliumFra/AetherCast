@@ -61,6 +61,8 @@ fn media_type(settings: VideoSettings, subtype: &GUID, encoded: bool) -> Result<
         media.SetUINT64(&MF_MT_FRAME_SIZE, (u64::from(settings.width) << 32) | u64::from(settings.height))?;
         media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(settings.fps) << 32) | 1)?;
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+        media.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        media.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         if encoded {
             media.SetUINT32(&MF_MT_AVG_BITRATE, settings.bitrate)?;
         } else {
@@ -93,7 +95,86 @@ impl Drop for BufferLock<'_> {
     }
 }
 
-/// Video-only MP4 writer. Call finish explicitly; a dropped unfinished writer
+#[derive(Clone, Copy, Debug)]
+pub struct AudioSettings {
+    pub sample_rate: u32,
+    pub channels: u32,
+    /// AAC bitrate in bytes/sec; 16000 = 128 kbit/sec.
+    pub bytes_per_second: u32,
+}
+
+impl AudioSettings {
+    fn validate(self) -> Result<()> {
+        if ![44_100, 48_000].contains(&self.sample_rate)
+            || ![1, 2].contains(&self.channels)
+            || ![12_000, 16_000, 20_000, 24_000].contains(&self.bytes_per_second) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        Ok(())
+    }
+    fn boundary(self, frames: u64) -> Result<i64> {
+        i64::try_from(u128::from(frames) * 10_000_000 / u128::from(self.sample_rate))
+            .map_err(|_| Error::from_hresult(E_INVALIDARG))
+    }
+}
+
+fn audio_type(settings: AudioSettings, encoded: bool) -> Result<IMFMediaType> {
+    settings.validate()?;
+    // SAFETY: MF initialized by recorder; valid attribute identifiers and values.
+    unsafe {
+        let media = MFCreateMediaType()?;
+        media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        media.SetGUID(&MF_MT_SUBTYPE, if encoded { &MFAudioFormat_AAC } else { &MFAudioFormat_PCM })?;
+        media.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, settings.channels)?;
+        media.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, settings.sample_rate)?;
+        media.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        if encoded {
+            media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, settings.bytes_per_second)?;
+            media.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+            media.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+        } else {
+            let align = settings.channels * 2;
+            media.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, align)?;
+            media.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, align * settings.sample_rate)?;
+            media.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        }
+        Ok(media)
+    }
+}
+
+fn create_sample(data: &[u8], start: i64, duration: i64) -> Result<IMFSample> {
+        let length = u32::try_from(data.len()).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        if length == 0 || duration <= 0 { return Err(Error::from_hresult(E_INVALIDARG)); }
+        // SAFETY: MF runtime and writer are alive; buffer capacity is validated
+        // below before copying. Sample retains its own reference to the buffer.
+        let sample = unsafe {
+            let buffer = MFCreateMemoryBuffer(length)?;
+            let mut ptr = std::ptr::null_mut();
+            let mut capacity = 0u32;
+            buffer.Lock(&mut ptr, Some(&mut capacity), None)?;
+            let lock = BufferLock { buffer: &buffer, active: true };
+            if ptr.is_null() || capacity < length { return Err(Error::from_hresult(E_POINTER)); }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            lock.unlock()?;
+            buffer.SetCurrentLength(length)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(start)?;
+            sample.SetSampleDuration(duration)?;
+            sample
+        };
+
+        Ok(sample)
+
+}
+
+struct AudioStream {
+    stream: u32,
+    settings: AudioSettings,
+    frames: u64,
+}
+
+/// MP4 writer with optional AAC audio. Call finish explicitly; a dropped unfinished writer
 /// may leave a truncated file. The caller chooses the output path.
 pub struct Mp4Recorder {
     writer: IMFSinkWriter,
@@ -102,12 +183,19 @@ pub struct Mp4Recorder {
     frame_bytes: u32,
     next_index: u64,
     failed: bool,
+    audio: Option<AudioStream>,
     _runtime: MediaRuntime,
 }
 impl Mp4Recorder {
     /// Creates a new recording. Refuses existing paths (not an atomic
     /// cross-process reservation; use a private directory for untrusted paths).
     pub fn create(path: &Path, settings: VideoSettings) -> Result<Self> {
+        Self::create_with_audio(path, settings, None)
+    }
+
+    /// Optional interleaved PCM16 input, encoded to AAC-LC by Media Foundation.
+    pub fn create_with_audio(path: &Path, settings: VideoSettings, audio: Option<AudioSettings>) -> Result<Self> {
+        if let Some(audio) = audio { audio.validate()?; }
         let frame_bytes = settings.frame_bytes()?;
         if path.extension().and_then(|x| x.to_str()).is_none_or(|x| !x.eq_ignore_ascii_case("mp4"))
             || path.try_exists().map_err(|_| Error::from_hresult(E_INVALIDARG))? {
@@ -119,7 +207,7 @@ impl Mp4Recorder {
         let runtime = MediaRuntime::new()?;
         // SAFETY: MF is initialized; all attribute objects and the terminated
         // path remain alive for the calls. No callback is registered.
-        let (writer, stream) = unsafe {
+        let (writer, stream, audio) = unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 1)?;
             let attributes = attributes.ok_or_else(|| Error::from_hresult(E_POINTER))?;
@@ -129,10 +217,15 @@ impl Mp4Recorder {
             let stream = writer.AddStream(&output)?;
             let input = media_type(settings, &MFVideoFormat_NV12, false)?;
             writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>)?;
+            let audio = if let Some(settings) = audio {
+                let stream = writer.AddStream(&audio_type(settings, true)?)?;
+                writer.SetInputMediaType(stream, &audio_type(settings, false)?, None::<&IMFAttributes>)?;
+                Some(AudioStream { stream, settings, frames: 0 })
+            } else { None };
             writer.BeginWriting()?;
-            (writer, stream)
+            (writer, stream, audio)
         };
-        Ok(Self { writer, stream, settings, frame_bytes, next_index: 0, failed: false, _runtime: runtime })
+        Ok(Self { writer, stream, settings, frame_bytes, next_index: 0, failed: false, audio, _runtime: runtime })
     }
 
     /// Submit one complete, tightly packed NV12 frame at the configured rate.
@@ -144,24 +237,7 @@ impl Mp4Recorder {
         let next = self.next_index.checked_add(1).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         let start = self.settings.boundary(self.next_index)?;
         let end = self.settings.boundary(next)?;
-        // SAFETY: MF runtime and writer are alive; buffer capacity is validated
-        // below before copying. Sample retains its own reference to the buffer.
-        let sample = unsafe {
-            let buffer = MFCreateMemoryBuffer(self.frame_bytes)?;
-            let mut ptr = std::ptr::null_mut();
-            let mut capacity = 0u32;
-            buffer.Lock(&mut ptr, Some(&mut capacity), None)?;
-            let lock = BufferLock { buffer: &buffer, active: true };
-            if ptr.is_null() || capacity < self.frame_bytes { return Err(Error::from_hresult(E_POINTER)); }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            lock.unlock()?;
-            buffer.SetCurrentLength(self.frame_bytes)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(start)?;
-            sample.SetSampleDuration(end - start)?;
-            sample
-        };
+        let sample = create_sample(data, start, end - start)?;
         // SAFETY: writer is in writing state and sample matches its input media type.
         if let Err(error) = unsafe { self.writer.WriteSample(self.stream, &sample) } {
             self.failed = true;
@@ -171,13 +247,36 @@ impl Mp4Recorder {
         Ok(())
     }
 
+    /// Write PCM16 little-endian interleaved audio; the caller supplies a
+    /// contiguous, aligned timeline starting at zero, at the selected rate.
+    pub fn write_pcm16(&mut self, data: &[u8]) -> Result<()> {
+        if self.failed { return Err(Error::from_hresult(E_INVALIDARG)); }
+        let audio = self.audio.as_mut().ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let align = (audio.settings.channels * 2) as usize;
+        if data.is_empty() || data.len() % align != 0 { return Err(Error::from_hresult(E_INVALIDARG)); }
+        let frames = u64::try_from(data.len() / align).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let next = audio.frames.checked_add(frames).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let start = audio.settings.boundary(audio.frames)?;
+        let end = audio.settings.boundary(next)?;
+        let sample = create_sample(data, start, end - start)?;
+        // SAFETY: live writer and PCM sample matching the selected audio stream.
+        if let Err(error) = unsafe { self.writer.WriteSample(audio.stream, &sample) } {
+            self.failed = true;
+            return Err(error);
+        }
+        audio.frames = next;
+        Ok(())
+    }
+
+    pub fn audio_frames_written(&self) -> u64 { self.audio.as_ref().map_or(0, |a| a.frames) }
+
     pub fn frames_written(&self) -> u64 { self.next_index }
 
     /// Finalize the MP4 container. Errors propagate; no success on Drop.
     pub fn finish(self) -> Result<()> {
         // SAFETY: owned writer is live; consuming self prevents a second finalization.
         unsafe { self.writer.Finalize()? };
-        if self.failed || self.next_index == 0 {
+        if self.failed || self.next_index == 0 || self.audio.as_ref().is_some_and(|a| a.frames == 0) {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
         Ok(())
