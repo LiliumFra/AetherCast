@@ -2,7 +2,7 @@
 //! Explicit local diagnostics for window capture, GPU processing, hardware MFTs.
 #[cfg(windows)]
 fn main()->Result<(),Box<dyn std::error::Error>>{
-    use aethercast_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},gpu_video::{GpuCompositor,GpuLayer},hardware_encoder::HardwareEncoder,recording::VideoSettings,window_capture::WindowCapture,windows_list::windows};
+    use midulive_windows_platform::{adapters,codec_probe::{hardware_encoders,Codec},gpu_video::{GpuCompositor,GpuLayer},hardware_encoder::HardwareEncoder,recording::VideoSettings,window_capture::WindowCapture,windows_list::windows};
     use std::time::{Duration,Instant};
     let args:Vec<_>=std::env::args().skip(1).collect();
     let devices=adapters()?;
