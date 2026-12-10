@@ -110,7 +110,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "aethercast-portable-core"
+name = "midulive-portable-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -124,10 +124,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "aethercast-windows-platform"
+name = "midulive-windows-platform"
 version = "0.1.0"
 dependencies = [
- "aethercast-portable-core",
+ "midulive-portable-core",
  "windows 0.62.2",
 ]
 
