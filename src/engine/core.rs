@@ -1021,8 +1021,8 @@ impl Engine {
         let kind = out.record_codec.encoder_kind();
         #[cfg(target_os = "linux")]
         let kind = if out.record_codec == crate::config::RecordCodec::Hevc {
-            log::warn!("HEVC aún no está disponible en Linux; la grabación usa H.264 hasta integrar VAAPI/Vulkan Video");
-            EncoderKind::H264Software
+            log::warn!("HEVC aún no está disponible en Linux; la grabación usa H.264 hasta integrar Vulkan Video");
+            EncoderKind::H264Hardware
         } else {
             out.record_codec.encoder_kind()
         };
@@ -2203,7 +2203,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
     use crate::config::{RecordCodec, RecordQuality};
     let files = tempfile::tempdir().unwrap();
     for (codec, expected_kind) in [
-        (RecordCodec::Hevc, if cfg!(target_os = "linux") { EncoderKind::H264Software } else { EncoderKind::HevcHardware }),
+        (RecordCodec::Hevc, if cfg!(target_os = "linux") { EncoderKind::H264Hardware } else { EncoderKind::HevcHardware }),
         (RecordCodec::H264, EncoderKind::H264Hardware),
     ] {
         let mut cfg = Config::default();

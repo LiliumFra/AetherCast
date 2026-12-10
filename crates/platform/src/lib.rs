@@ -63,6 +63,8 @@ pub mod cv;
 #[path = "h264_linux.rs"]
 pub mod h264;
 #[cfg(target_os = "linux")]
+pub mod nvenc;
+#[cfg(target_os = "linux")]
 #[path = "input_linux.rs"]
 pub mod input;
 #[cfg(target_os = "linux")]

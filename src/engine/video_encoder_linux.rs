@@ -107,11 +107,33 @@ impl KeyframeClock {
     }
 }
 
+enum LinuxEncoderBackend {
+    Nvenc(platform::nvenc::NvencH264Encoder),
+    OpenH264(platform::h264::H264Encoder),
+}
+
+impl LinuxEncoderBackend {
+    fn encode_nv12(&mut self, frame: &PixelBuffer, keyframe: bool) -> Result<platform::h264::EncodedFrame, String> {
+        match self {
+            Self::Nvenc(encoder) => encoder.encode_nv12(frame, keyframe),
+            Self::OpenH264(encoder) => encoder.encode_nv12(frame, keyframe),
+        }
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> bool {
+        match self {
+            Self::Nvenc(encoder) => encoder.set_bitrate(kbps),
+            Self::OpenH264(encoder) => encoder.set_bitrate(kbps),
+        }
+    }
+}
+
 pub struct VideoEncoder {
     cfg: VideoEncoderConfig,
     track: u8,
     input_size: (u32, u32),
-    encoder: Mutex<platform::h264::H264Encoder>,
+    encoder: Mutex<LinuxEncoderBackend>,
+    hardware: bool,
     bitrate_kbps: AtomicU32,
     encoded: AtomicU64,
     failed: AtomicU64,
@@ -138,24 +160,55 @@ impl VideoEncoder {
         if cfg.kind == EncoderKind::HevcHardware {
             bail!("HEVC por hardware aún no está disponible en Linux; requiere VAAPI o Vulkan Video");
         }
-        // H264Hardware y H264Software usan este fallback CPU hasta que llegue
-        // VAAPI/Vulkan Video. La selección sigue siendo válida para que una
-        // configuración macOS abra en Linux.
+        // En NVIDIA, H264Hardware usa NVENC. En el resto conservamos OpenH264
+        // como fallback explícito hasta completar el backend multi-vendor de
+        // Vulkan Video; así una configuración macOS sigue abriendo en Linux.
         let high_profile = cfg.profile == H264Profile::High;
-        let encoder = platform::h264::H264Encoder::new(
-            cfg.width,
-            cfg.height,
-            cfg.fps,
-            cfg.bitrate_kbps,
-            cfg.keyframe_sec,
-            high_profile,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let mut backend = None;
+        if cfg.kind == EncoderKind::H264Hardware {
+            let profile = match cfg.profile {
+                H264Profile::Baseline => platform::nvenc::NvencH264Profile::Baseline,
+                H264Profile::Main => platform::nvenc::NvencH264Profile::Main,
+                H264Profile::High => platform::nvenc::NvencH264Profile::High,
+            };
+            match platform::nvenc::NvencH264Encoder::new(
+                cfg.width,
+                cfg.height,
+                cfg.fps,
+                cfg.bitrate_kbps,
+                cfg.keyframe_sec,
+                profile,
+                cfg.rate_control == RateControl::Abr,
+                cfg.real_time,
+            ) {
+                Ok(encoder) => {
+                    log::info!("H.264 Linux: codificación NVENC por hardware activa");
+                    backend = Some(LinuxEncoderBackend::Nvenc(encoder));
+                }
+                Err(error) => log::warn!("NVENC no disponible; H.264 cae a OpenH264: {error}"),
+            }
+        }
+        let hardware = matches!(backend, Some(LinuxEncoderBackend::Nvenc(_)));
+        let encoder = match backend {
+            Some(backend) => backend,
+            None => LinuxEncoderBackend::OpenH264(
+                platform::h264::H264Encoder::new(
+                    cfg.width,
+                    cfg.height,
+                    cfg.fps,
+                    cfg.bitrate_kbps,
+                    cfg.keyframe_sec,
+                    high_profile,
+                )
+                .map_err(anyhow::Error::msg)?,
+            ),
+        };
         Ok(Self {
             cfg: cfg.clone(),
             track,
             input_size,
             encoder: Mutex::new(encoder),
+            hardware,
             bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
             encoded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -165,7 +218,7 @@ impl VideoEncoder {
     }
 
     pub fn hardware(&self) -> Option<bool> {
-        Some(false)
+        Some(self.hardware)
     }
 
     pub fn bitrate_kbps(&self) -> u32 {

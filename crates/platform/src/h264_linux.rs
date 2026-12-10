@@ -167,7 +167,7 @@ fn strip_start_code(nal: &[u8]) -> Option<&[u8]> {
     }
 }
 
-fn avc_config(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+pub(crate) fn avc_config(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(sps.len() + pps.len() + 11);
     out.push(1);
     out.extend_from_slice(&sps[1..4.min(sps.len())]);

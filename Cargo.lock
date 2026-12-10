@@ -4335,6 +4335,7 @@ dependencies = [
  "openh264",
  "pipewire-sys",
  "pollster 0.4.0",
+ "rusty_nvenc",
  "soundkit-aac",
  "tokio",
  "v4l",
@@ -6764,6 +6765,12 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
+
+[[package]]
+name = "rusty_nvenc"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62f3f2bfd826c53972153bedeab28b696f45755d42b4cacc5228a93194d58e78"
 
 [[package]]
 name = "rustybuzz"
