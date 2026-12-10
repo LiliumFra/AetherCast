@@ -674,7 +674,7 @@ impl RtmpClient {
         self.io.socket().set_nonblocking(true)?;
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();
-        let mut result = Ok(());
+        let mut result: Result<()> = Ok(());
         // Cede al envío de audio y vídeo aunque sigan entrando controles.
         for _ in 0..CONTROL_READS_PER_POLL {
             match self.io.read(&mut buf) {
