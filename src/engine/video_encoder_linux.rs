@@ -327,16 +327,38 @@ impl VideoEncoder {
 
     pub fn set_bitrate(&self, kbps: u32) -> bool {
         let kbps = kbps.clamp(100, 500_000);
-        // Recrear Vulkan Video con frames en vuelo perdería sus paquetes y podía
-        // soltar recursos antes de que el hardware terminara. Primero se drenan
-        // y se emiten con su PTS original; después se cambia la tasa.
-        self.flush();
-        if self.encoder.lock().set_bitrate(kbps) {
-            self.bitrate_kbps.store(kbps, Ordering::Relaxed);
-            true
-        } else {
-            false
+        // Mantener el mutex evita que un frame entre entre el flush y la
+        // recreación del encoder. Sus paquetes conservan el PTS original.
+        let (changed, outputs) = {
+            let mut backend = self.encoder.lock();
+            match &mut *backend {
+                LinuxEncoderBackend::VulkanVideo(encoder) => {
+                    let drained = match encoder.flush() {
+                        Ok(frames) => vulkan_outputs(frames),
+                        Err(error) => {
+                            log::warn!("vídeo Linux: no se pudo vaciar Vulkan Video antes del bitrate: {error}");
+                            Vec::new()
+                        }
+                    };
+                    let changed = encoder.set_bitrate(kbps);
+                    if changed {
+                        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                    }
+                    (changed, drained)
+                }
+                _ => {
+                    let changed = backend.set_bitrate(kbps);
+                    if changed {
+                        self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                    }
+                    (changed, Vec::new())
+                }
+            }
+        };
+        for output in outputs {
+            self.emit_encoded(output.encoded, output.pts_ms);
         }
+        changed
     }
 
     pub fn request(&self, need: KeyframeNeed) {

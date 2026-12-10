@@ -76,10 +76,15 @@ fn save_portal_token(token: &str) {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true).mode(0o600);
-    if let Ok(mut file) = options.open(path) {
+    if let Ok(mut file) = options.open(&path) {
         use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
         let _ = file.write_all(token.as_bytes());
         let _ = file.write_all(b"\n");
+        drop(file);
+        // OpenOptions::mode sólo aplica al crearlo; el token debe quedar privado
+        // también si ya existía con una umask o permisos más abiertos.
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
 }
 
