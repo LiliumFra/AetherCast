@@ -57,13 +57,16 @@ impl LiveMixer{
     pub fn stats(&self)->MixStats{self.stats}
     /// Drain bounded packets and append one ready block of interleaved stereo
     /// PCM16. Delay the output to give independent endpoints time to arrive.
-    /// A zero-length result means the next block is not due yet.
+    /// A zero-length result means the next block is not due yet. The limit
+    /// caps emission, not packet ingestion; it may advance between calls.
     pub fn poll(&mut self,limit:u64,out:&mut Vec<u8>)->Result<usize>{
         out.clear();
         let now=self.clock.now_100ns()?;
         let elapsed=u64::try_from(u128::from(now.saturating_sub(self.origin))*u128::from(RATE)/10_000_000)
             .map_err(|_|Error::from_hresult(E_INVALIDARG))?;
-        let horizon=self.written.saturating_add(MAX_AHEAD).min(limit);
+        // The output limit may advance every video tick. Keep future samples
+        // inside the bounded queue instead of losing their packet tails.
+        let horizon=self.written.saturating_add(MAX_AHEAD);
         if elapsed.saturating_sub(self.written)>MAX_AHEAD+self.latency_frames{return Err(Error::from_hresult(E_INVALIDARG))}
         for source in &mut self.sources{
             for _ in 0..64{
