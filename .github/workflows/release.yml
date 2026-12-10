@@ -4,8 +4,7 @@ name: Release
 # publica esa versión: compila la app, crea la etiqueta vX.Y.Z y la release con el
 # zip, su SHA-256 y las notas de los commits desde la versión anterior.
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
