@@ -337,8 +337,9 @@ mod tests {
         match device_utilization(None) {
             Some(u) => assert!((0.0..=100.0).contains(&u)),
             None => {
-                assert!(std::env::var_os("AETHERCAST_REQUIRE_GPU_TELEMETRY").is_none(),
-                    "GPU telemetry required but unavailable");
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_some()
+                    && std::env::var_os("AETHERCAST_REQUIRE_GPU_TELEMETRY").is_none(),
+                    "GPU telemetry unavailable outside a CI runner or in strict mode");
                 let mut gpu = metal();
                 gpu.utilization = None;
                 gpu.utilization_avg = None;
