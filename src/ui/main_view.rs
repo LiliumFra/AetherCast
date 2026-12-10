@@ -47,7 +47,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use arrayvec::ArrayVec;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -325,7 +325,7 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                ::platform::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
@@ -2179,6 +2179,57 @@ fn canvas_rects(container: Bounds<Pixels>, canvases: &[(Canvas, (u32, u32))]) ->
         .collect()
 }
 
+
+/// Convierte el preview NV12/BGRA del backend CPU Linux al `RenderImage` BGRA
+/// que espera el atlas de GPUI. Es una copia de preview; el camino Vulkan debe
+/// reemplazarla por una textura compartida como hace `paint_surface` en macOS.
+#[cfg(target_os = "linux")]
+fn linux_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<std::sync::Arc<RenderImage>> {
+    use crate::engine::sys::{PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_VIDEO_RANGE};
+
+    let lock = frame.lock_read()?;
+    let width = frame.width();
+    let height = frame.height();
+    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
+    if frame.pixel_format() == PIXEL_FORMAT_32BGRA {
+        let plane = lock.plane(0)?;
+        for y in 0..height {
+            let src = plane.row(y, width * 4);
+            let dst = &mut rgba[y * width * 4..y * width * 4 + src.len()];
+            dst.copy_from_slice(src);
+        }
+    } else {
+        let y_plane = lock.plane(0)?;
+        let uv_plane = lock.plane(1)?;
+        let video_range = frame.pixel_format() == PIXEL_FORMAT_NV12_VIDEO_RANGE;
+        let bt709 = !frame.is_bt601();
+        for y in 0..height {
+            let ys = y_plane.row(y, width);
+            let uvs = uv_plane.row(y / 2, width.div_ceil(2) * 2);
+            for x in 0..width {
+                let yy = ys[x] as f32;
+                let cb = uvs[x / 2 * 2] as f32 - 128.0;
+                let cr = uvs[x / 2 * 2 + 1] as f32 - 128.0;
+                let yv = if video_range { (yy - 16.0) * 255.0 / 219.0 } else { yy };
+                let uv_scale = if video_range { 255.0 / 224.0 } else { 1.0 };
+                let (cb, cr) = (cb * uv_scale, cr * uv_scale);
+                let (r, g, b) = if bt709 {
+                    (yv + 1.5748 * cr, yv - 0.1873 * cb - 0.4681 * cr, yv + 1.8556 * cb)
+                } else {
+                    (yv + 1.4020 * cr, yv - 0.3441 * cb - 0.7141 * cr, yv + 1.7720 * cb)
+                };
+                let offset = (y * width + x) * 4;
+                rgba[offset] = b.round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 1] = g.round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 2] = r.round().clamp(0.0, 255.0) as u8;
+                rgba[offset + 3] = 255;
+            }
+        }
+    }
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width as u32, height as u32, rgba)?;
+    Some(std::sync::Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buffer)])))
+}
+
 /// Nombre del lienzo encima de él; el que se edita, resaltado y con un punto de acento.
 fn paint_canvas_label(
     canvas: Canvas,
@@ -2462,6 +2513,10 @@ impl Render for PreviewView {
                     .size_full()
                     .child({
                         let canvases = canvases.clone();
+                        #[cfg(target_os = "linux")]
+                        let preview_images = std::rc::Rc::new(RefCell::new(
+                            HashMap::<Canvas, (crate::engine::sys::PixelBuffer, std::sync::Arc<RenderImage>)>::new(),
+                        ));
                         canvas(
                             move |bounds, window, _| {
                                 bounds_cell.set(Some(bounds));
@@ -2477,7 +2532,23 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            let mut cache = preview_images.borrow_mut();
+                                            let current = cache.get(canvas).filter(|(cached, _)| cached == frame).map(|(_, image)| image.clone());
+                                            let image = current.or_else(|| {
+                                                let image = linux_render_image(frame)?;
+                                                if let Some((_, previous)) = cache.insert(*canvas, (frame.clone(), image.clone())) {
+                                                    let _ = window.drop_image(previous);
+                                                }
+                                                Some(image)
+                                            });
+                                            if let Some(image) = image {
+                                                let _ = window.paint_image(*rect, *rect, Corners::default(), image, 0, false);
+                                            }
+                                        }
                                     }
                                 }
                                 if rects.len() > 1 {

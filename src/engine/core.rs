@@ -1008,7 +1008,15 @@ impl Engine {
             }
         }
         let out = &config.output;
+        #[cfg(target_os = "macos")]
         let kind = out.record_codec.encoder_kind();
+        #[cfg(target_os = "linux")]
+        let kind = if out.record_codec == crate::config::RecordCodec::Hevc {
+            log::warn!("HEVC aún no está disponible en Linux; la grabación usa H.264 hasta integrar VAAPI/Vulkan Video");
+            EncoderKind::H264Software
+        } else {
+            out.record_codec.encoder_kind()
+        };
         let info = SessionInfo {
             width: video.width,
             height: video.height,
@@ -1726,12 +1734,7 @@ struct LiveActivity {
 
 impl LiveActivity {
     fn start(keep_display: bool) -> Self {
-        use objc2_foundation::{NSActivityOptions, ns_string};
-        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
-        if keep_display {
-            options |= NSActivityOptions::IdleDisplaySleepDisabled;
-        }
-        let activity = platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"));
+        let activity = platform::process::Activity::begin_live("Grabación o transmisión en curso", keep_display);
         Self { _activity: activity, keeps_display: keep_display }
     }
 }
@@ -1747,7 +1750,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = objc2::rc::autoreleasepool(|_| MetalResources::prepare()) {
+        if let Some(metal) = platform::autoreleasepool(|| MetalResources::prepare()) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
@@ -1801,7 +1804,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = objc2::rc::autoreleasepool(|_| any_live.then(|| LiveActivity::start(keep_display)));
+            let next = platform::autoreleasepool(|| any_live.then(|| LiveActivity::start(keep_display)));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
@@ -1923,7 +1926,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
         // Sin este pool, los objetos autoliberados de CoreImage (y con ellos los
         // frames que referencian) se acumularían para siempre en este hilo.
-        objc2::rc::autoreleasepool(|_| {
+        platform::autoreleasepool(|| {
             let wall_ms = crate::config::now_ms();
             enum Submitted {
                 None,
@@ -2184,7 +2187,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
     use crate::config::{RecordCodec, RecordQuality};
     let files = tempfile::tempdir().unwrap();
     for (codec, expected_kind) in [
-        (RecordCodec::Hevc, EncoderKind::HevcHardware),
+        (RecordCodec::Hevc, if cfg!(target_os = "linux") { EncoderKind::H264Software } else { EncoderKind::HevcHardware }),
         (RecordCodec::H264, EncoderKind::H264Hardware),
     ] {
         let mut cfg = Config::default();
@@ -2206,7 +2209,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
             assert!(session.pipelines[0].is_none(), "no crea pipeline de emisión sólo por grabar");
             let rec = session.recording.as_ref().expect("codificador dedicado de grabación");
             assert_eq!(rec.kind, expected_kind);
-            assert_eq!(rec.info.hevc, codec == RecordCodec::Hevc);
+            assert_eq!(rec.info.hevc, expected_kind.is_hevc());
             assert_eq!(rec.info.video_kbps, RecordQuality::High.bitrate_kbps(1280, 720, 30).unwrap());
             assert!(rec.info.video_kbps > cfg.output.video_bitrate_kbps);
             assert!(rec.governor.is_none(), "el bitrate dinámico de red no debe degradar la grabación");
@@ -2275,8 +2278,7 @@ fn repeated_publications_release_native_sessions() {
 #[cfg(test)]
 #[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA};
 
     let size = (1280, 720);
     let mut scene = Scene::new("Captura compartida");
@@ -2295,7 +2297,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: Some(mask.clone()) })]);
     let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
-    let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = BufferPool::new(16, 16, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
     assert!(!main.changed(0) && !vertical.changed(0));
@@ -2310,8 +2312,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
 #[cfg(test)]
 #[test]
 fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA};
 
     let size = (128, 72);
     let mut scene = Scene::new("Cartela sobre vídeo");
@@ -2321,7 +2322,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: None })]);
     let mut scene = Arc::new(scene);
     let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
-    let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = |w| BufferPool::new(w, 16, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame(16));
     assert!(render.changed(0));
     raw.publish(frame(16));

@@ -1,17 +1,30 @@
 # Development
 
-Requires macOS 14 or later and stable Rust.
+Requires stable Rust. macOS 14 or later is the complete platform; Linux is an in-progress port with a working CPU fallback pipeline.
+
+Linux build dependencies (Debian/Ubuntu names): `libpipewire-0.3-dev`, `libspa-0.2-dev`, `libpulse-dev`, `libv4l-dev`, `libclang-dev`, `pkg-config`, plus the usual Wayland/X11 development packages required by GPUI. Screen capture needs a running PipeWire session, `xdg-desktop-portal` and a desktop portal backend. The CPU fallback works without special GPU support; the planned zero-copy path will require a Vulkan-capable driver with DMA-BUF import and either VAAPI or Vulkan Video encode support.
 
 ```sh
 cargo run --release          # run
 cargo test                   # tests, including UI tests in a headless window (run them in debug)
 ./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
+./scripts/package-linux.sh     # build dist/Midulive-X.Y.Z-linux-amd64.deb (Linux)
 ./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
 ./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
 ./scripts/release.sh 0.2.0   # publish a release (see below)
 ```
 
 `bundle.sh` signs with the first code-signing identity in your keychain (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+
+
+## Linux port status
+
+The Linux port keeps the same engine API and confines FFI/unsafe code to `crates/platform`:
+
+- Implemented: V4L2 cameras (NV12/YUYV/MJPEG), PulseAudio/PipeWire-compatible microphone and monitor-source capture through CPAL, xdg-desktop-portal + raw PipeWire screen/window capture, CPU compositing, OpenH264 H.264 and SoundKit AAC. `--selftest` exercises composite → encode → record without UI.
+- PipeWire video currently copies MemFd/SHM or mappable DMA-BUF frames to CPU memory. The intended zero-copy path is DMA-BUF import into the Vulkan compositor and direct use by a VAAPI/Vulkan Video encoder; neither the Vulkan compositor nor hardware encoder is implemented yet.
+- OpenH264 is a development fallback, not the licensing decision for a production codec. OpenH264 itself is BSD-licensed, but Cisco's patent-license promise applies to Cisco's prebuilt binaries; a self-compiled distributed binary needs separate legal review. Releases should prefer VAAPI/Vulkan Video or load Cisco's official binary explicitly. Do not treat the current fallback as confirmation that patent obligations are covered.
+- Browser sources, media-file playback, background removal/segmentation, HEVC and persistent portal source enumeration remain pending. Linux preview painting works through a CPU conversion rather than a shared GPU texture. The portal may ask the user to choose the screen/window when capture starts.
 
 ## Platform credentials
 
@@ -49,7 +62,7 @@ cd web && npx wrangler deploy   # set CLOUDFLARE_ACCOUNT_ID if your login has se
 
 ## Diagnostics
 
-The app logs to `~/Library/Logs/Midulive/midulive.log` (`MIDULIVE_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `MIDULIVE_CONFIG_DIR` uses an alternative settings folder.
+The app logs to `~/Library/Logs/Midulive/midulive.log` on macOS and `~/.local/state/midulive/midulive.log` on Linux (`MIDULIVE_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `MIDULIVE_CONFIG_DIR` uses an alternative settings folder.
 
 `MIDULIVE_FAULTS` simulates failures to rehearse recovery (seconds after each capture starts; each happens once): `screen-stop`, `camera-stall`, `mic-stall`.
 
@@ -77,7 +90,7 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 
 ## How it stays light
 
-- Capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes.
+- On macOS, capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes. The Linux target is being built around DMA-BUF/Vulkan for the same zero-copy property; its initial CPU fallback copies frames.
 - An unchanged scene isn't recomposited; a still web page doesn't count as a change.
 - Expensive work only exists while used: the vertical encoder, person segmentation and each web page. With no preview, stream or recording, screen capture drops to 1 fps and the camera eventually stops.
 - The preview renders at its on-screen size and pauses when the window is hidden. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).

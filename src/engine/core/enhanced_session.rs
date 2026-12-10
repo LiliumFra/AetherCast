@@ -643,6 +643,7 @@ pub(super) mod tests {
 
     /// De punta a punta: motor real (compositor + VideoToolbox) enviando tres
     /// calidades por una conexión multipista a un servidor RTMP local.
+    #[cfg_attr(target_os = "linux", ignore = "requiere HEVC por hardware; pendiente VAAPI/Vulkan Video")]
     #[test]
     fn multitrack_end_to_end() {
         let config = stream_config();

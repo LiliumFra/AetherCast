@@ -114,8 +114,15 @@ pub fn sysctl_u64(name: &str) -> Option<u64> {
 pub struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
 impl Activity {
-    pub fn begin(options: NSActivityOptions, reason: &NSString) -> Self {
-        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, reason)))
+    /// Marca una actividad de grabación/transmisión con plazos de audio/vídeo.
+    /// `keep_display` impide también que se apague la pantalla mientras se captura.
+    pub fn begin_live(reason: &str, keep_display: bool) -> Self {
+        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
+        if keep_display {
+            options |= NSActivityOptions::IdleDisplaySleepDisabled;
+        }
+        let reason = NSString::from_str(reason);
+        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason)))
     }
 }
 

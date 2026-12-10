@@ -1,0 +1,729 @@
+//! Compositor CPU inicial para Linux.
+//!
+//! Implementa la misma API que el compositor Metal de macOS para desacoplar el
+//! engine de la plataforma. Es funcional para `--selftest` y fuentes básicas
+//! (color, imagen, texto, vídeo/cámara/pantalla cuando exista captura); las
+//! operaciones se implementan en memoria NV12/BGRA de `platform::cv`. El backend
+//! Vulkan/DMA-BUF sustituirá la rasterización CPU sin cambiar el engine.
+
+use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_32BGRA, PIXEL_FORMAT_NV12_FULL_RANGE, PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer};
+use crate::config::{
+    ChatHighlight, ChatMessage, Countdown, Mask, Scene, Source, SourceKind, TwitchAlert, contain,
+};
+use std::collections::HashMap;
+
+#[derive(Clone)]
+enum LayerContent {
+    Color(u32),
+    Frame(PixelBuffer),
+}
+
+/// Una capa ya resuelta: contenido + rectángulo de destino en coordenadas de lienzo.
+#[derive(Clone)]
+pub struct Layer {
+    content: LayerContent,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
+    region: [f32; 4],
+}
+
+const FULL_REGION: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// Frame de una fuente y, si se le quita el fondo, la máscara de la persona.
+pub struct SourceFrame {
+    pub frame: PixelBuffer,
+    pub person: Option<PixelBuffer>,
+}
+
+/// Dónde se renderiza: salida de programa o preview.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    Program,
+    Preview(u32, u32),
+}
+
+/// Recursos del renderer. En esta primera implementación no hay dispositivo GPU
+/// que inicializar; conserva la forma de la API para que `core` no dependa de Metal.
+#[derive(Clone)]
+pub struct MetalResources;
+
+impl MetalResources {
+    pub fn prepare() -> Option<Self> {
+        Some(Self)
+    }
+}
+
+/// Render ya calculado. En CPU `submit_*` rasteriza de inmediato y
+/// `complete_render` sólo entrega el resultado, igual que un comando GPU ya esperado.
+pub struct PendingRender {
+    buffer: PixelBuffer,
+    preview: Option<PixelBuffer>,
+}
+
+pub struct TwitchLayers {
+    pub layers: Vec<Layer>,
+    pub preview_only: bool,
+}
+
+type ImageCache = std::rc::Rc<std::cell::RefCell<HashMap<String, Option<PixelBuffer>>>>;
+type TextCache = std::rc::Rc<std::cell::RefCell<HashMap<(String, u32, u32), Option<PixelBuffer>>>>;
+
+pub struct Compositor {
+    canvas: (u32, u32),
+    images: ImageCache,
+    texts: TextCache,
+    /// Tamaño nativo de cada fuente (según el último frame o recurso cargado).
+    pub native_sizes: HashMap<u64, (f32, f32)>,
+    sizes_changed: bool,
+    chat: Option<std::sync::Arc<ChatHighlight>>,
+    feed_messages: std::sync::Arc<Vec<ChatMessage>>,
+    alert: Option<std::sync::Arc<TwitchAlert>>,
+    /// Dónde queda la tarjeta de chat en el lienzo.
+    pub chat_rect: Option<(f32, f32, f32, f32)>,
+    twitch_layers: Vec<Layer>,
+    twitch_preview_only: bool,
+}
+
+impl Compositor {
+    pub fn new(_metal: MetalResources) -> Self {
+        Self {
+            canvas: (0, 0),
+            images: Default::default(),
+            texts: Default::default(),
+            native_sizes: HashMap::new(),
+            sizes_changed: false,
+            chat: None,
+            feed_messages: Default::default(),
+            alert: None,
+            chat_rect: None,
+            twitch_layers: Vec::new(),
+            twitch_preview_only: false,
+        }
+    }
+
+    pub fn renderer(&self) -> super::gpu::Renderer {
+        // Hasta el backend Vulkan se informa como fallo de GPU: la composición sí
+        // existe, pero el diagnóstico no debe afirmar que usa hardware gráfico.
+        super::gpu::Renderer::Failed
+    }
+
+    pub fn set_canvas(&mut self, width: u32, height: u32) {
+        self.canvas = (width, height);
+    }
+
+    pub fn release_unused_pools(&mut self, _program: bool, _preview: bool) {}
+
+    pub fn finish_transition(&self) {}
+
+    pub fn share_images(&mut self, other: &Compositor) {
+        self.images = other.images.clone();
+        self.texts = other.texts.clone();
+    }
+
+    pub fn clear_images(&self) {
+        self.images.borrow_mut().clear();
+        self.texts.borrow_mut().clear();
+    }
+
+    pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<std::sync::Arc<ChatHighlight>>) {
+        self.chat = chat;
+        let previous = self.native_sizes.len();
+        self.native_sizes.retain(|id, _| keep.contains_key(id));
+        self.sizes_changed |= self.native_sizes.len() != previous;
+    }
+
+    pub fn take_sizes_changed(&mut self) -> bool {
+        std::mem::take(&mut self.sizes_changed)
+    }
+
+    fn note_size(&mut self, id: u64, size: (f32, f32)) {
+        self.sizes_changed |= self.native_sizes.insert(id, size) != Some(size);
+    }
+
+    #[cfg(test)]
+    pub fn compose(&mut self, scene: &Scene, frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+        self.compose_at(scene, crate::config::now_ms(), frame_for)
+    }
+
+    pub fn compose_at(
+        &mut self,
+        scene: &Scene,
+        now_ms: u64,
+        mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
+    ) -> Vec<Layer> {
+        self.chat_rect = None;
+        let mut layers = Vec::with_capacity(scene.sources.len());
+        for (index, source) in scene.sources.iter().enumerate() {
+            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                continue;
+            }
+            match &source.kind {
+                SourceKind::Color { rgb } => {
+                    self.note_size(source.id, (source.w, source.h));
+                    layers.push(layer(LayerContent::Color(*rgb), source.x, source.y, source.w, source.h, source.opacity));
+                }
+                SourceKind::Text { text, size, rgb } => {
+                    if let Some(frame) = self.text_frame(text, *size, *rgb) {
+                        self.push_frame_layer(&mut layers, source, frame, None);
+                    }
+                }
+                SourceKind::Countdown(countdown) => {
+                    let text = countdown.display_text(now_ms);
+                    if let Some(frame) = self.text_frame(&text, countdown.style.size, countdown.style.rgb) {
+                        self.push_frame_layer(&mut layers, source, frame, None);
+                    }
+                }
+                SourceKind::Image { path } => {
+                    let loaded = self.image_frame(path);
+                    if let Some(frame) = loaded {
+                        self.push_frame_layer(&mut layers, source, frame, None);
+                    }
+                }
+                SourceKind::Chat(style) => {
+                    if let Some(chat) = &self.chat {
+                        let text = format!("{}: {}", chat.name, chat.text);
+                        if let Some(frame) = self.text_frame(&text, style.size, chat.color) {
+                            self.push_frame_layer(&mut layers, source, frame, None);
+                            if let Some(last) = layers.last() {
+                                self.chat_rect = Some((last.x, last.y, last.w, last.h));
+                            }
+                        }
+                    }
+                }
+                SourceKind::ChatFeed(style) => {
+                    self.note_size(source.id, (source.w, source.h));
+                    let mut y = source.y + source.h;
+                    let line_h = style.size * 1.35;
+                    let mut count = 0;
+                    let feed_messages = self.feed_messages.clone();
+                    for message in feed_messages.iter().rev().filter(|m| style.platforms.includes(m.platform)) {
+                        if count >= 8 || y - line_h < source.y {
+                            break;
+                        }
+                        let text = format!("{}: {}", message.content.name, message.content.text);
+                        if let Some(frame) = self.text_frame(&text, style.size, message.content.color) {
+                            let scale = (source.w / frame.width() as f32).min(1.0);
+                            let h = frame.height() as f32 * scale;
+                            y -= h;
+                            layers.push(layer(LayerContent::Frame(frame), source.x, y, source.w, h, source.opacity));
+                        }
+                        count += 1;
+                    }
+                }
+                SourceKind::TwitchAlerts(style) => {
+                    if let Some(alert) = self.alert.clone() {
+                        if alert.test || style.shows(alert.event) {
+                            let text = if alert.text.is_empty() {
+                                format!("{} · {}", alert.name, alert.title)
+                            } else {
+                                format!("{} · {} — {}", alert.name, alert.title, alert.text)
+                            };
+                            if let Some(frame) = self.text_frame(&text, style.size, style.rgb) {
+                                let scale = (source.w / frame.width() as f32).min(1.0);
+                                let w = frame.width() as f32 * scale;
+                                let h = frame.height() as f32 * scale;
+                                let x = source.x + (source.w - w) / 2.0;
+                                let y = source.y + (source.h - h) / 2.0;
+                                self.twitch_layers.push(layer(LayerContent::Frame(frame), x, y, w, h, source.opacity));
+                                self.twitch_preview_only = alert.test;
+                            }
+                        }
+                    }
+                }
+                SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Browser(_) => {
+                    if let Some(input) = frame_for(index) {
+                        self.push_frame_layer(&mut layers, source, input.frame, input.person);
+                    }
+                }
+            }
+        }
+        layers
+    }
+
+    fn push_frame_layer(&mut self, layers: &mut Vec<Layer>, source: &Source, frame: PixelBuffer, person: Option<PixelBuffer>) {
+        let (iw, ih) = (frame.width() as f32, frame.height() as f32);
+        if iw < 1.0 || ih < 1.0 {
+            return;
+        }
+        self.note_size(source.id, (iw, ih));
+        let ((x, y, w, h), _) = contain(source.rect(), source.crop.visible((iw, ih)));
+        let mut layer = layer(LayerContent::Frame(frame), x, y, w, h, source.opacity);
+        layer.region = source.crop.uv((iw, ih));
+        // La máscara de persona todavía no tiene modelo Linux; cuando exista se
+        // aplicará en `blend_layer` igual que en Metal. Conservar el argumento
+        // evita que esa integración cambie `compose_at`.
+        let _ = person.filter(|_| source.effects.remove_background);
+        // Máscaras/bordes/sombras quedan pendientes en el rasterizador CPU; el
+        // recorte rectangular básico sí queda representado por `region`.
+        if source.effects.mask != Mask::None || source.effects.border_width > 0.0 || source.effects.shadow {
+            log::debug!("Efectos de forma aún no implementados en el compositor CPU Linux");
+        }
+        layers.push(layer);
+    }
+
+    fn image_frame(&mut self, path: &str) -> Option<PixelBuffer> {
+        if let Some(cached) = self.images.borrow().get(path) {
+            return cached.clone();
+        }
+        let loaded = load_image(path);
+        self.images.borrow_mut().insert(path.to_string(), loaded.clone());
+        loaded
+    }
+
+    fn text_frame(&mut self, text: &str, size: f32, rgb: u32) -> Option<PixelBuffer> {
+        let key = (text.to_string(), size.to_bits(), rgb);
+        if let Some(cached) = self.texts.borrow().get(&key) {
+            return cached.clone();
+        }
+        let rendered = rasterize_text(text, size, rgb);
+        self.texts.borrow_mut().insert(key, rendered.clone());
+        rendered
+    }
+
+    pub fn waiting_for_images(&self) -> bool {
+        false
+    }
+
+    pub fn has_fresh_images(&self) -> bool {
+        false
+    }
+
+    pub fn set_clock(&mut self, _tick: std::time::Instant) {}
+
+    pub fn animating(&self) -> bool {
+        false
+    }
+
+    pub fn update_feeds(&mut self, messages: &std::sync::Arc<Vec<ChatMessage>>, _live: bool) -> bool {
+        let changed = !std::sync::Arc::ptr_eq(&self.feed_messages, messages) && self.feed_messages != *messages;
+        self.feed_messages = messages.clone();
+        changed
+    }
+
+    pub fn needs_chat_settle(&self) -> bool {
+        false
+    }
+
+    pub fn set_twitch_alert(&mut self, alert: Option<std::sync::Arc<TwitchAlert>>) {
+        self.alert = alert;
+    }
+
+    pub fn take_twitch_layers(&mut self) -> Option<TwitchLayers> {
+        let layers = std::mem::take(&mut self.twitch_layers);
+        let preview_only = std::mem::take(&mut self.twitch_preview_only);
+        (!layers.is_empty()).then_some(TwitchLayers { layers, preview_only })
+    }
+
+    pub fn shows_twitch_alert(&self) -> bool {
+        self.alert.is_some()
+    }
+
+    pub fn render(&mut self, layers: &[Layer], target: Target) -> Option<PixelBuffer> {
+        self.render_frame(layers, target, None).map(|(frame, _)| frame)
+    }
+
+    pub fn render_frame(
+        &mut self,
+        layers: &[Layer],
+        target: Target,
+        preview_size: Option<(u32, u32)>,
+    ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+        let (w, h) = self.target_size(target)?;
+        let output = render_layers(layers, w, h, target)?;
+        let scaled = if matches!(target, Target::Program) {
+            preview_size.and_then(|(pw, ph)| {
+                let preview_layer = self.full_layer(output.clone(), 1.0);
+                render_layers(&[preview_layer], pw, ph, Target::Preview(pw, ph))
+            })
+        } else {
+            None
+        };
+        Some((output, scaled))
+    }
+
+    pub fn submit_frame(&mut self, layers: &[Layer], target: Target, preview_size: Option<(u32, u32)>) -> Option<PendingRender> {
+        let (buffer, preview) = self.render_frame(layers, target, preview_size)?;
+        Some(PendingRender { buffer, preview })
+    }
+
+    pub fn render_transition(
+        &mut self,
+        first: &[Layer],
+        second: Option<&[Layer]>,
+        opacity: f32,
+        target: Target,
+        preview_size: Option<(u32, u32)>,
+    ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+        let mut first = first.to_vec();
+        for layer in &mut first {
+            layer.opacity *= if second.is_some() { 1.0 } else { opacity };
+        }
+        let mut layers = first;
+        if let Some(second) = second {
+            let mut second = second.to_vec();
+            for layer in &mut second {
+                layer.opacity *= opacity;
+            }
+            layers.extend(second);
+        }
+        self.render_frame(&layers, target, preview_size)
+    }
+
+    pub fn submit_transition(
+        &mut self,
+        first: &[Layer],
+        second: Option<&[Layer]>,
+        opacity: f32,
+        target: Target,
+        preview_size: Option<(u32, u32)>,
+    ) -> Option<PendingRender> {
+        let (buffer, preview) = self.render_transition(first, second, opacity, target, preview_size)?;
+        Some(PendingRender { buffer, preview })
+    }
+
+    pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
+        Some((pending.buffer, pending.preview))
+    }
+
+    pub fn full_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
+        let (w, h) = self.canvas;
+        layer(LayerContent::Frame(frame), 0.0, 0.0, w as f32, h as f32, opacity)
+    }
+
+    pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
+        let (w, h) = (pw.max(1), ph.max(1));
+        let preview = Layer {
+            content: LayerContent::Frame(output.clone()),
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+            opacity: 1.0,
+            region: FULL_REGION,
+        };
+        render_layers(&[preview], w, h, Target::Preview(w, h))
+    }
+
+    fn target_size(&self, target: Target) -> Option<(u32, u32)> {
+        let (w, h) = match target {
+            Target::Program => self.canvas,
+            Target::Preview(w, h) => (w, h),
+        };
+        (w > 0 && h > 0 && w <= 16384 && h <= 16384).then_some((w, h))
+    }
+}
+
+fn layer(content: LayerContent, x: f32, y: f32, w: f32, h: f32, opacity: f32) -> Layer {
+    Layer { content, x, y, w, h, opacity, region: FULL_REGION }
+}
+
+fn rgb(rgb: u32) -> [u8; 3] {
+    [((rgb >> 16) & 255) as u8, ((rgb >> 8) & 255) as u8, (rgb & 255) as u8]
+}
+
+fn load_image(path: &str) -> Option<PixelBuffer> {
+    let image = image::open(path).ok()?.to_rgba8();
+    let (w, h) = image.dimensions();
+    let pool = BufferPool::new(w, h, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709)?;
+    let mut out = pool.next_mut()?;
+    {
+        let mut lock = out.lock()?;
+        let mut plane = lock.plane_mut(0)?;
+        for y in 0..h as usize {
+            let row = plane.row_mut(y, w as usize * 4)?;
+            for (x, dst) in row.chunks_exact_mut(4).enumerate() {
+                let px = image.get_pixel(x as u32, y as u32).0;
+                dst.copy_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+    }
+    Some(out.into_shared())
+}
+
+trait RowMut<'a> {
+    fn row_mut(&mut self, y: usize, len: usize) -> Option<&mut [u8]>;
+}
+
+impl<'a> RowMut<'a> for platform::cv::PlaneMut<'a> {
+    fn row_mut(&mut self, y: usize, len: usize) -> Option<&mut [u8]> {
+        let start = y.checked_mul(self.stride)?;
+        let end = start.checked_add(len.min(self.stride))?;
+        (end <= self.data.len()).then_some(&mut self.data[start..end])
+    }
+}
+
+fn font() -> Option<ab_glyph::FontArc> {
+    static FONT: std::sync::OnceLock<Option<ab_glyph::FontArc>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        const PATHS: &[&str] = &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ];
+        PATHS.iter().find_map(|path| std::fs::read(path).ok().and_then(|data| ab_glyph::FontArc::try_from_vec(data).ok()))
+    })
+    .clone()
+}
+
+fn measure_text(text: &str, size: f32) -> Option<(f32, f32)> {
+    use ab_glyph::{Font, ScaleFont};
+    let font = font()?;
+    let scaled = font.as_scaled(size.max(1.0));
+    let mut width = 0.0f32;
+    let mut previous = None;
+    for c in text.chars() {
+        let id = font.glyph_id(c);
+        if let Some(previous) = previous {
+            width += scaled.kern(previous, id);
+        }
+        width += scaled.h_advance(id);
+        previous = Some(id);
+    }
+    let height = (scaled.ascent() - scaled.descent()).max(size);
+    Some((width.ceil().max(1.0), height.ceil().max(1.0)))
+}
+
+fn rasterize_text(text: &str, size: f32, rgb_value: u32) -> Option<PixelBuffer> {
+    use ab_glyph::{Font, ScaleFont, point};
+    if text.is_empty() {
+        return None;
+    }
+    let font = font()?;
+    let size = size.clamp(6.0, 500.0);
+    let scaled = font.as_scaled(size);
+    let (width, height) = measure_text(text, size)?;
+    let (width, height) = (width as u32 + 2, height as u32 + 2);
+    if width > 8192 || height > 4096 {
+        return None;
+    }
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    let color = rgb(rgb_value);
+    let mut x = 1.0f32;
+    let baseline = scaled.ascent() + 1.0;
+    let mut previous = None;
+    for c in text.chars() {
+        let id = font.glyph_id(c);
+        if let Some(previous) = previous {
+            x += scaled.kern(previous, id);
+        }
+        let glyph = id.with_scale_and_position(size, point(x, baseline));
+        x += scaled.h_advance(id);
+        previous = Some(id);
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if px < 0 || py < 0 || px >= width as i32 || py >= height as i32 {
+                    return;
+                }
+                let at = (py as usize * width as usize + px as usize) * 4;
+                let alpha = (coverage * 255.0).min(255.0) as u8;
+                rgba[at] = color[0];
+                rgba[at + 1] = color[1];
+                rgba[at + 2] = color[2];
+                rgba[at + 3] = alpha;
+            });
+        }
+    }
+    let pool = BufferPool::new(width, height, PIXEL_FORMAT_32BGRA, ColorMatrix::Bt709)?;
+    let mut out = pool.next_mut()?;
+    {
+        let mut lock = out.lock()?;
+        let mut plane = lock.plane_mut(0)?;
+        for y in 0..height as usize {
+            let row = plane.row_mut(y, width as usize * 4)?;
+            for (x, dst) in row.chunks_exact_mut(4).enumerate() {
+                let at = (y * width as usize + x) * 4;
+                dst.copy_from_slice(&[rgba[at + 2], rgba[at + 1], rgba[at], rgba[at + 3]]);
+            }
+        }
+    }
+    Some(out.into_shared())
+}
+
+fn sample_bgra(frame: &PixelBuffer, u: f32, v: f32) -> Option<[u8; 4]> {
+    let (w, h) = (frame.width(), frame.height());
+    let x = (u.clamp(0.0, 1.0) * w.saturating_sub(1) as f32).round() as usize;
+    let y = (v.clamp(0.0, 1.0) * h.saturating_sub(1) as f32).round() as usize;
+    let lock = frame.lock_read()?;
+    let plane = lock.plane(0)?;
+    let row = plane.row(y, w * 4);
+    let px = row.get(x * 4..x * 4 + 4)?;
+    Some([px[2], px[1], px[0], px[3]])
+}
+
+fn sample_nv12(frame: &PixelBuffer, u: f32, v: f32) -> Option<[u8; 4]> {
+    let (w, h) = (frame.width(), frame.height());
+    let x = (u.clamp(0.0, 1.0) * w.saturating_sub(1) as f32).round() as usize;
+    let y = (v.clamp(0.0, 1.0) * h.saturating_sub(1) as f32).round() as usize;
+    let lock = frame.lock_read()?;
+    let y_plane = lock.plane(0)?;
+    let uv_plane = lock.plane(1)?;
+    let yv = *y_plane.row(y, w).get(x)? as f32;
+    let cx = x / 2;
+    let cy = y / 2;
+    let row = uv_plane.row(cy, uv_plane.width);
+    let cb = *row.get(cx * 2)? as f32 - 128.0;
+    let cr = *row.get(cx * 2 + 1)? as f32 - 128.0;
+    let video_range = frame.pixel_format() == PIXEL_FORMAT_NV12_VIDEO_RANGE;
+    let luma = if video_range { (yv - 16.0) * 255.0 / 219.0 } else { yv };
+    let chroma = if video_range { cb * 255.0 / 224.0 } else { cb };
+    let chroma_r = if video_range { cr * 255.0 / 224.0 } else { cr };
+    let (r, g, b) = if frame.is_bt601() {
+        (luma + 1.402 * chroma_r, luma - 0.3441 * chroma - 0.7141 * chroma_r, luma + 1.772 * chroma)
+    } else {
+        (luma + 1.5748 * chroma_r, luma - 0.1873 * chroma - 0.4681 * chroma_r, luma + 1.8556 * chroma)
+    };
+    Some([r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8, 255])
+}
+
+fn sample(content: &LayerContent, u: f32, v: f32) -> Option<[u8; 4]> {
+    match content {
+        LayerContent::Color(value) => {
+            let [r, g, b] = rgb(*value);
+            Some([r, g, b, 255])
+        }
+        LayerContent::Frame(frame) if frame.pixel_format() == PIXEL_FORMAT_32BGRA => sample_bgra(frame, u, v),
+        LayerContent::Frame(frame) if frame.is_planar() => sample_nv12(frame, u, v),
+        _ => None,
+    }
+}
+
+fn blend_layer(dst: &mut [[f32; 4]], width: usize, height: usize, layer: &Layer) {
+    let x0 = layer.x.floor().max(0.0) as usize;
+    let y0 = layer.y.floor().max(0.0) as usize;
+    let x1 = (layer.x + layer.w).ceil().min(width as f32) as usize;
+    let y1 = (layer.y + layer.h).ceil().min(height as f32) as usize;
+    if x0 >= x1 || y0 >= y1 || layer.w <= 0.0 || layer.h <= 0.0 {
+        return;
+    }
+    let [u0, v0, u1, v1] = layer.region;
+    for y in y0..y1 {
+        let local_y = (y as f32 + 0.5 - layer.y) / layer.h;
+        let v = v0 + local_y.clamp(0.0, 1.0) * (v1 - v0);
+        for x in x0..x1 {
+            let local_x = (x as f32 + 0.5 - layer.x) / layer.w;
+            let u = u0 + local_x.clamp(0.0, 1.0) * (u1 - u0);
+            let Some([r, g, b, a]) = sample(&layer.content, u, v) else { continue };
+            let sa = (a as f32 / 255.0) * layer.opacity.clamp(0.0, 1.0);
+            if sa <= 0.0 {
+                continue;
+            }
+            let px = &mut dst[y * width + x];
+            let da = px[3];
+            let inv = 1.0 - sa;
+            for (out, src) in px.iter_mut().zip([r, g, b]) {
+                *out = (src as f32 / 255.0) * sa + *out * inv;
+            }
+            px[3] = sa + da * inv;
+        }
+    }
+}
+
+fn write_nv12(rgba: &[[f32; 4]], width: usize, height: usize, matrix: ColorMatrix, video_range: bool) -> Option<PixelBuffer> {
+    let format = if video_range { PIXEL_FORMAT_NV12_VIDEO_RANGE } else { PIXEL_FORMAT_NV12_FULL_RANGE };
+    let pool = BufferPool::new(width as u32, height as u32, format, matrix)?;
+    let mut out = pool.next_mut()?;
+    {
+        let mut lock = out.lock()?;
+        {
+            let mut y_plane = lock.plane_mut(0)?;
+            for y in 0..height {
+                let row = y_plane.row_mut(y, width)?;
+                for (x, dst) in row.iter_mut().enumerate().take(width) {
+                    let px = rgba[y * width + x];
+                    let (r, g, b) = (px[0], px[1], px[2]);
+                    let luma = match matrix {
+                        ColorMatrix::Bt709 => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                        ColorMatrix::Bt601 => 0.299 * r + 0.587 * g + 0.114 * b,
+                    };
+                    let value = if video_range { 16.0 + luma * 219.0 } else { luma * 255.0 };
+                    *dst = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        {
+            let mut uv_plane = lock.plane_mut(1)?;
+            let chroma_w = width.div_ceil(2);
+            let chroma_h = height.div_ceil(2);
+            for cy in 0..chroma_h {
+                let row = uv_plane.row_mut(cy, chroma_w * 2)?;
+                for cx in 0..chroma_w {
+                    // Promedia el bloque 2×2 disponible; evita el parpadeo cromático
+                    // de muestrear sólo el píxel superior izquierdo en texto fino.
+                    let mut sum = [0.0f32; 3];
+                    let mut count = 0.0f32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let (x, y) = (cx * 2 + dx, cy * 2 + dy);
+                            if x < width && y < height {
+                                let px = rgba[y * width + x];
+                                sum[0] += px[0];
+                                sum[1] += px[1];
+                                sum[2] += px[2];
+                                count += 1.0;
+                            }
+                        }
+                    }
+                    let (r, g, b) = (sum[0] / count, sum[1] / count, sum[2] / count);
+                    let (luma, cb_scale, cr_scale) = match matrix {
+                        ColorMatrix::Bt709 => (0.2126 * r + 0.7152 * g + 0.0722 * b, 1.8556, 1.5748),
+                        ColorMatrix::Bt601 => (0.299 * r + 0.587 * g + 0.114 * b, 1.772, 1.402),
+                    };
+                    let mut cb = (b - luma) / cb_scale;
+                    let mut cr = (r - luma) / cr_scale;
+                    if video_range {
+                        cb *= 224.0 / 255.0;
+                        cr *= 224.0 / 255.0;
+                    }
+                    row[cx * 2] = (128.0 + cb * 255.0).round().clamp(0.0, 255.0) as u8;
+                    row[cx * 2 + 1] = (128.0 + cr * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    Some(out.into_shared())
+}
+
+fn render_layers(layers: &[Layer], width: u32, height: u32, target: Target) -> Option<PixelBuffer> {
+    let (width, height) = (width as usize, height as usize);
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return None;
+    }
+    let mut rgba = vec![[0.0f32; 4]; width * height];
+    for layer in layers {
+        blend_layer(&mut rgba, width, height, layer);
+    }
+    match target {
+        Target::Program => write_nv12(&rgba, width, height, ColorMatrix::Bt709, true),
+        Target::Preview(..) => write_nv12(&rgba, width, height, ColorMatrix::Bt601, false),
+    }
+}
+
+/// Tamaño natural de una imagen de archivo.
+pub fn image_size(path: &str) -> Option<(f32, f32)> {
+    let (w, h) = image::image_dimensions(path).ok()?;
+    Some((w as f32, h as f32))
+}
+
+/// Medida de una cuenta atrás con la rasterización CPU (fuentes del sistema).
+pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
+    let style = &countdown.style;
+    let mut width = 0.0f32;
+    let mut height = 0.0f32;
+    for text in countdown.layout_texts() {
+        let (w, h) = measure_text(&text, style.size)?;
+        width = width.max(w);
+        height = height.max(h);
+    }
+    let pad = if style.background { style.bg_padding.max(0.0) * 2.0 } else { 0.0 };
+    Some((width + pad, height + pad))
+}

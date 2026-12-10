@@ -72,19 +72,33 @@ impl Machine for System {
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| {
-            let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
-            // Vídeos grabados en vertical: la transformación gira 90°.
-            let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
-            let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
-            (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
-        })
+        video_size_av(path)
     }
     fn countdown_size(&self, countdown: &Countdown) -> Option<(f32, f32)> {
         crate::engine::compositor::countdown_size(countdown)
     }
 }
 
+
+#[cfg(target_os = "macos")]
+fn video_size_av(path: &str) -> Option<(f32, f32)> {
+    platform::autoreleasepool(|| {
+        let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
+        // Vídeos grabados en vertical: la transformación gira 90°.
+        let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
+        let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
+        (w > 0.0 && h > 0.0).then_some((w as f32, h as f32))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn video_size_av(_path: &str) -> Option<(f32, f32)> {
+    // La reproducción/sonda de archivos llegará con GStreamer o FFmpeg; no se
+    // inventa geometría mientras tanto.
+    None
+}
+
+#[cfg(target_os = "macos")]
 fn system_displays() -> Vec<ObsDisplay> {
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
 
@@ -100,6 +114,12 @@ fn system_displays() -> Vec<ObsDisplay> {
             ObsDisplay { id, uuid, pixels }
         })
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn system_displays() -> Vec<ObsDisplay> {
+    // Los monitores se enumerarán mediante xdg-desktop-portal/PipeWire.
+    Vec::new()
 }
 
 /// Carpeta de configuración de OBS.

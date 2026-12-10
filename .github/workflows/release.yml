@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  build-macos:
     if: startsWith(github.event.head_commit.message, 'chore(release):')
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +40,6 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Build and package
@@ -50,13 +49,77 @@ jobs:
           MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
         run: ./scripts/package.sh
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/
+          if-no-files-found: error
+
+  build-linux:
+    if: startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang libclang-dev pkg-config nasm python3-pil dpkg-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libpulse-dev libv4l-dev libvulkan-dev \
+            libasound2-dev libwayland-dev libx11-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libxss-dev libegl1-mesa-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Validate selftest
+        env:
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
+        run: cargo run -- --selftest --secs 2
+
+      - name: Build and package
+        env:
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
+        run: ./scripts/package-linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/*.deb*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-macos, build-linux]
+    if: startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          zip="dist/Midulive-$VERSION-macos-arm64.zip"
-          gh release create "v$VERSION" "$zip" "$zip.sha256" \
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p dist
+          cp artifacts/macos-dist/* dist/
+          cp artifacts/linux-dist/* dist/
+          zip="dist/Midulive-$version-macos-arm64.zip"
+          deb=$(ls dist/Midulive-$version-linux-*.deb | head -1)
+          gh release create "v$version" \
+            "$zip" "$zip.sha256" "$deb" "$deb.sha256" \
             --target "$GITHUB_SHA" \
-            --title "Midulive $VERSION" \
+            --title "Midulive $version" \
             --notes-file dist/release-notes.md

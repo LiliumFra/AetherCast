@@ -1,0 +1,242 @@
+//! Codificador de vídeo en Linux.
+//!
+//! Punto de integración del backend OpenH264/VAAPI/Vulkan Video. La primera
+//! etapa conserva exactamente la API del codificador de macOS para que el engine
+//! sea multiplataforma; las sesiones fallan de forma explícita hasta añadir el
+//! backend real en `crates/platform`.
+
+use super::flv::{self, MediaPacket};
+use super::sys::PixelBuffer;
+use crate::config::{EncoderKind, H264Profile, RateControl};
+use anyhow::{Result, bail};
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct VideoEncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub keyframe_sec: u32,
+    pub kind: EncoderKind,
+    pub profile: H264Profile,
+    pub rate_control: RateControl,
+    pub real_time: bool,
+    pub quality: Option<f32>,
+}
+
+pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyframeNeed {
+    Now,
+    Recovery,
+}
+
+pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTick {
+    pub index: u64,
+    pub fps: u32,
+    pub align: u64,
+}
+
+const RECOVERY_MAX_WAIT_SEC: u64 = 3;
+const NO_GOP: u64 = u64::MAX;
+
+pub struct KeyframeClock(Mutex<ClockState>);
+
+struct ClockState {
+    now: bool,
+    recovery: bool,
+    last_gop: u64,
+    last_key_tick: u64,
+    decided: Option<(u64, bool)>,
+}
+
+impl KeyframeClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(ClockState {
+            now: true,
+            recovery: false,
+            last_gop: NO_GOP,
+            last_key_tick: NO_GOP,
+            decided: None,
+        })))
+    }
+
+    fn request(&self, need: KeyframeNeed) {
+        let mut state = self.0.lock();
+        match need {
+            KeyframeNeed::Now => state.now = true,
+            KeyframeNeed::Recovery => state.recovery = true,
+        }
+    }
+
+    fn decide(&self, tick: FrameTick, keyframe_sec: u32) -> bool {
+        let mut state = self.0.lock();
+        if let Some((index, keyframe)) = state.decided
+            && index == tick.index
+        {
+            return keyframe;
+        }
+        if !tick.index.is_multiple_of(tick.align.max(1)) {
+            return false;
+        }
+        let fps = u64::from(tick.fps.max(1));
+        let gop_ticks = (fps * u64::from(keyframe_sec.clamp(1, 10))).max(1);
+        let gop = tick.index / gop_ticks;
+        let scheduled = std::mem::replace(&mut state.last_gop, gop) != gop;
+        let now = std::mem::take(&mut state.now);
+        let recovery = state.recovery && {
+            let max_wait = RECOVERY_MAX_WAIT_SEC * fps;
+            let until_next = gop_ticks - tick.index % gop_ticks;
+            let last = state.last_key_tick;
+            until_next > max_wait && (last == NO_GOP || tick.index.saturating_sub(last) >= max_wait)
+        };
+        let keyframe = scheduled || now || recovery;
+        if keyframe {
+            state.recovery = false;
+            state.last_key_tick = tick.index;
+        }
+        state.decided = Some((tick.index, keyframe));
+        keyframe
+    }
+}
+
+pub struct VideoEncoder {
+    cfg: VideoEncoderConfig,
+    track: u8,
+    input_size: (u32, u32),
+    encoder: Mutex<platform::h264::H264Encoder>,
+    bitrate_kbps: AtomicU32,
+    encoded: AtomicU64,
+    failed: AtomicU64,
+    keyframes: Arc<KeyframeClock>,
+    sink: Arc<PacketSink>,
+}
+
+impl VideoEncoder {
+    pub fn new(cfg: &VideoEncoderConfig, sink: PacketSink) -> Result<Self> {
+        Self::new_track(cfg, 0, (cfg.width, cfg.height), sink)
+    }
+
+    pub fn new_track(cfg: &VideoEncoderConfig, track: u8, input_size: (u32, u32), sink: PacketSink) -> Result<Self> {
+        Self::new_in_group(cfg, track, input_size, sink, KeyframeClock::new())
+    }
+
+    pub fn new_in_group(
+        cfg: &VideoEncoderConfig,
+        track: u8,
+        input_size: (u32, u32),
+        sink: PacketSink,
+        keyframes: Arc<KeyframeClock>,
+    ) -> Result<Self> {
+        if cfg.kind == EncoderKind::HevcHardware {
+            bail!("HEVC por hardware aún no está disponible en Linux; requiere VAAPI o Vulkan Video");
+        }
+        // H264Hardware y H264Software usan este fallback CPU hasta que llegue
+        // VAAPI/Vulkan Video. La selección sigue siendo válida para que una
+        // configuración macOS abra en Linux.
+        let high_profile = cfg.profile == H264Profile::High;
+        let encoder = platform::h264::H264Encoder::new(
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            cfg.bitrate_kbps,
+            cfg.keyframe_sec,
+            high_profile,
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            track,
+            input_size,
+            encoder: Mutex::new(encoder),
+            bitrate_kbps: AtomicU32::new(cfg.bitrate_kbps),
+            encoded: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            keyframes,
+            sink: Arc::new(sink),
+        })
+    }
+
+    pub fn hardware(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) -> bool {
+        let kbps = kbps.clamp(100, 500_000);
+        if self.encoder.lock().set_bitrate(kbps) {
+            self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn request(&self, need: KeyframeNeed) {
+        self.keyframes.request(need);
+    }
+
+    fn keyframe_at(&self, tick: FrameTick) -> bool {
+        self.keyframes.decide(tick, self.cfg.keyframe_sec)
+    }
+
+    #[cfg(test)]
+    pub fn encode(&self, frame: &PixelBuffer, pts_ms: u64, duration_ms: u64) -> bool {
+        let fps = self.cfg.fps.max(1);
+        let tick = FrameTick { index: pts_ms * u64::from(fps) / 1000, fps, align: 1 };
+        self.encode_at(frame, pts_ms, duration_ms, tick)
+    }
+
+    pub fn encode_at(&self, frame: &PixelBuffer, pts_ms: u64, _duration_ms: u64, tick: FrameTick) -> bool {
+        let keyframe = self.keyframe_at(tick);
+        if frame.width() as u32 != self.input_size.0 || frame.height() as u32 != self.input_size.1 {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let encoded = self.encoder.lock().encode_nv12(frame, keyframe);
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                log::warn!("H.264 Linux: {error}");
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        if encoded.avcc.is_empty() {
+            // Frame omitido por control de bitrate: no es un fallo del pipeline.
+            return true;
+        }
+        if let Some(config) = encoded.config {
+            (self.sink)(flv::video_sequence_header_track(&config, false, self.track));
+        }
+        let len = encoded.avcc.len();
+        let Some(packet) = flv::video_frame_track(len, encoded.keyframe, pts_ms as u32, 0, false, self.track, |dst| {
+            dst.extend_from_slice(&encoded.avcc);
+            true
+        }) else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        (self.sink)(packet);
+        self.encoded.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub fn frames_encoded(&self) -> u64 {
+        self.encoded.load(Ordering::Relaxed)
+    }
+
+    pub fn frames_failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+}

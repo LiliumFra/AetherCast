@@ -4,6 +4,7 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,8 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            objc2::rc::autoreleasepool(|_| {
+            #[cfg(target_os = "macos")]
+            platform::autoreleasepool(|| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
                     NSProcessInfoThermalState::Fair => Thermal::Fair,
@@ -330,6 +332,7 @@ mod tests {
         assert!(f.iter().any(|f| f.why.contains("12 frames")));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn lee_el_uso_de_gpu() {
         // En cualquier Mac con GPU hay un IOAccelerator con estadísticas.

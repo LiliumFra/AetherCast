@@ -1792,7 +1792,7 @@ impl Config {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        base.join(if cfg!(target_os = "linux") { "midulive" } else { "Midulive" }).join("config.json")
     }
 
     pub fn load() -> Self {
