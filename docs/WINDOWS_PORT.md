@@ -22,7 +22,7 @@ cargo test --locked -p midulive
 
 ## Phase 1: shared frame timing
 
-The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. Windows and Linux CI passed; macOS validation of timing changes remains pending.
+The original monotonic frame-grid calculation is now in `src/timing.rs`, shared by the production engine and the portable suite. The arithmetic and clock origins are preserved. Two new tests cover 24–120 fps, exact boundaries after 24 hours, fractional frame periods and the existing zero-fps fallback. The portable suite including timing passed on Windows, Linux and macOS in run 48464944860; the full inherited app regression remained in progress.
 
 ## CI findings
 
@@ -83,9 +83,23 @@ cargo run --locked -p aethercast-windows-platform --example audio_capture
 cargo run --locked -p aethercast-windows-platform --example audio_capture -- 0
 ```
 
-The diagnostic saves and transmits no audio. CI only enumerates endpoints, and a headless machine can have none. Compilation of this revision and physical audio capture remain unverified.
+The diagnostic saves and transmits no audio. CI only enumerates endpoints, and a headless machine can have none. The Windows job in run 48464944860 passed compilation, QPC tests and audio enumeration. Physical audio capture remains unverified.
 
 References: [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/coreaudio/capturing-a-stream), [loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording), [GetBuffer timestamp and ownership contract](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getbuffer), [QPC frequency](https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency).
+
+## Phase 6: native H.264 MP4 recording (experimental)
+
+`recording.rs` implements a thread-confined Media Foundation sink writer with tightly packed NV12 input, H.264 output and a local MP4 container. COM and Media Foundation startup/shutdown are balanced by ownership guards. Frame size, dimensions, bitrate and rate are validated. Each frame timestamp is derived from its index in 100 ns units, without accumulating rounded durations. Buffer lock/unlock is balanced, errors propagate, and finalization is explicit. Hardware transforms may be permitted by configuration, but selection and performance are not certified. The initial path copies CPU NV12 bytes into an MF buffer; it does not yet accept D3D textures, provide AAC, or output encoded elementary-stream packets to RTMP.
+
+Run on Windows:
+
+```powershell
+cargo test --locked -p aethercast-windows-platform native_h264_mp4_round_trip_decodes_all_frames -- --nocapture
+```
+
+The new test creates a temporary MP4 with 30 synthetic 320×240 NV12 frames, verifies H.264 stream metadata and decodes all 30 frames via the native source reader; temporary files are removed on test exit. This revision's test result is pending. Media Foundation and its H.264 codec must be available; Windows N editions may require the Media Feature Pack. Existing files are rejected by a preflight check, not an atomic reservation. Use a private output directory. A failed or interrupted recording can leave an incomplete file; crash-resilient recording remains future work.
+
+References: [sink writer tutorial](https://learn.microsoft.com/en-us/windows/win32/medfound/tutorial--using-the-sink-writer-to-encode-video), [H.264 input formats](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder), [windows-rs 0.62.2 sink writer](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFSinkWriter.html), [source reader](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/Media/MediaFoundation/struct.IMFSourceReader.html).
 
 ## Backend backlog (not implemented)
 
@@ -93,7 +107,7 @@ References: [WASAPI capture](https://learn.microsoft.com/en-us/windows/win32/cor
 - Validate GPUI Windows backend and local patches before committing to UI architecture.
 - Design shared engine ownership of GPU frames; validate experimental DXGI acquisition and implement Windows Graphics Capture for individual windows.
 - Validate WASAPI capture/loopback on physical devices; implement mixer, format conversion, event-driven capture, clock drift correction and recovery.
-- Evaluate Media Foundation hardware MFTs and vendor encoders for H.264/HEVC; establish software fallback.
+- Validate native MP4 round trip; implement D3D11/NV12 surface interop, H.264 elementary stream extraction for RTMP, AAC, HEVC and hardware encoder selection.
 - Add native camera/video capture, shared textures, rendering and preview; measure GPU/CPU transfers.
 - Implement browser source, text, background segmentation, and device recovery; verify dual canvases.
 - Preserve RTMP(S), muxing, recording, chat and OAuth. Use independent OAuth registrations; never reuse original credentials.
