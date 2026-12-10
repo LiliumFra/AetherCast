@@ -36,8 +36,11 @@ sha2 = "0.11"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sys-locale = "0.3.2"
+
 [workspace]
-members = ["crates/platform"]
+members = ["crates/platform", "crates/portable-core"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
