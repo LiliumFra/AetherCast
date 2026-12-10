@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 /// A real Direct3D device. WARP is selected explicitly and never described as
 /// hardware acceleration. COM references release resources automatically.
 pub struct GraphicsDevice {
-    device: ID3D11Device,
+    pub(crate) device: ID3D11Device,
     level: D3D_FEATURE_LEVEL,
     adapter_luid: Option<u64>,
 }
@@ -29,7 +29,7 @@ pub struct GraphicsDevice {
 /// Owned single-sample BGRA texture in device-local/default memory.
 /// Contents are unspecified until written by capture or rendering.
 pub struct BgraTexture {
-    texture: ID3D11Texture2D,
+    pub(crate) texture: ID3D11Texture2D,
 }
 
 impl GraphicsDevice {
@@ -315,6 +315,11 @@ impl DesktopCapture {
     /// CPU fallback for the MP4 writer. Read the latest frame into reusable
     /// NV12 storage. This is intentionally NOT a zero-copy or HDR path.
     /// Call only after a successful capture. No raw mapped pointer escapes.
+    pub fn latest_gpu_nv12(&mut self) -> Result<crate::gpu_video::Nv12Surface> {
+        let source=self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        crate::gpu_video::convert(&self.graphics.device,&self.context,source)
+    }
+
     pub fn read_latest_nv12(&mut self, output: &mut Vec<u8>) -> Result<(u32,u32)> {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
