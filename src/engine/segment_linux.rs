@@ -94,7 +94,7 @@ fn run(
         if fast && next % 2 == 0 {
             continue;
         }
-        let mask = match segment_frame(&model, &frame) {
+        let mask = match segment_mask(&model, &frame) {
             Ok(mask) => mask,
             Err(error) => {
                 if !warned {
@@ -104,13 +104,13 @@ fn run(
                 continue;
             }
         };
-        if let Some(mask) = matte.update(&mask, &frame) {
+        if let Some(mask) = matte.update(&mask, MODEL_SIZE, MODEL_SIZE, &frame) {
             output.publish(frame, mask);
         }
     }
 }
 
-fn segment_frame(model: &Model, frame: &PixelBuffer) -> Result<PixelBuffer, String> {
+fn segment_mask(model: &Model, frame: &PixelBuffer) -> Result<Vec<u8>, String> {
     let input =
         model_input(frame, MODEL_SIZE).ok_or_else(|| "formato de frame no admitido".to_string())?;
     let input = Tensor::from_shape(&[1, 3, MODEL_SIZE, MODEL_SIZE], &input)
@@ -128,30 +128,12 @@ fn segment_frame(model: &Model, frame: &PixelBuffer) -> Result<PixelBuffer, Stri
             values.len()
         ));
     }
-    let mut target = BufferPool::new(
-        MODEL_SIZE as u32,
-        MODEL_SIZE as u32,
-        PIXEL_FORMAT_R8,
-        ColorMatrix::Bt709,
-    )
-    .and_then(|pool| pool.next_mut())
-    .ok_or_else(|| "no se pudo crear la máscara R8".to_string())?;
-    {
-        let mut lock = target
-            .lock()
-            .ok_or_else(|| "máscara R8 no escribible".to_string())?;
-        let plane = lock
-            .plane_mut(0)
-            .ok_or_else(|| "máscara R8 sin plano".to_string())?;
-        for y in 0..MODEL_SIZE {
-            let start = y * plane.stride;
-            for x in 0..MODEL_SIZE {
-                plane.data[start + x] =
-                    (values[y * MODEL_SIZE + x].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-        }
-    }
-    Ok(target.into_shared())
+    // Devolver directamente la máscara evita materializar un PixelBuffer R8
+    // intermedio y copiarlo otra vez antes del suavizado temporal.
+    Ok(values
+        .iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+        .collect())
 }
 
 /// Entrada RGB 0..1 NCHW redimensionada por muestreo cercano. El modelo de
@@ -248,16 +230,20 @@ struct Matte {
     height: usize,
     value: Vec<f32>,
     luma: Vec<u8>,
-    mask_now: Vec<u8>,
     luma_now: Vec<u8>,
     columns: LumaColumns,
     pool: Option<BufferPool>,
 }
 
 impl Matte {
-    fn update(&mut self, mask: &PixelBuffer, frame: &PixelBuffer) -> Option<PixelBuffer> {
-        let (w, h) = (mask.width(), mask.height());
-        if w == 0 || h == 0 {
+    fn update(
+        &mut self,
+        mask: &[u8],
+        w: usize,
+        h: usize,
+        frame: &PixelBuffer,
+    ) -> Option<PixelBuffer> {
+        if w == 0 || h == 0 || mask.len() != w * h {
             return None;
         }
         if (w, h) != (self.width, self.height) {
@@ -267,22 +253,13 @@ impl Matte {
                 ..Self::default()
             };
         }
-        self.mask_now.resize(w * h, 0);
-        if let Some(lock) = mask.lock_read()
-            && let Some(plane) = lock.plane(0)
-        {
-            for row in 0..h {
-                let src = plane.row(row, w);
-                self.mask_now[row * w..row * w + src.len()].copy_from_slice(src);
-            }
-        }
         let luma = sample_luma(frame, w, h, &mut self.luma_now, &mut self.columns)
             .then_some(self.luma_now.as_slice());
         if self.value.len() != w * h {
-            self.value = self.mask_now.iter().map(|&m| m as f32 / 255.0).collect();
+            self.value = mask.iter().map(|&m| m as f32 / 255.0).collect();
             self.luma = luma.map_or_else(|| vec![0; w * h], <[u8]>::to_vec);
         } else {
-            smooth(&mut self.value, &mut self.luma, &self.mask_now, luma);
+            smooth(&mut self.value, &mut self.luma, mask, luma);
         }
 
         if self.pool.is_none() {
@@ -413,9 +390,8 @@ mod tests {
                 px.copy_from_slice(&[64, 128, 220, 255]);
             }
         }
-        let mask = segment_frame(&model, &frame.into_shared()).expect("inferencia");
-        assert_eq!((mask.width(), mask.height()), (MODEL_SIZE, MODEL_SIZE));
-        assert_eq!(mask.pixel_format(), PIXEL_FORMAT_R8);
+        let mask = segment_mask(&model, &frame.into_shared()).expect("inferencia");
+        assert_eq!(mask.len(), MODEL_SIZE * MODEL_SIZE);
     }
 
     #[test]
@@ -483,7 +459,7 @@ mod tests {
                 uv.data.fill(128);
             }
         }
-        let mask = segment_frame(&model, &frame.into_shared()).expect("inferencia NV12");
-        assert_eq!((mask.width(), mask.height()), (MODEL_SIZE, MODEL_SIZE));
+        let mask = segment_mask(&model, &frame.into_shared()).expect("inferencia NV12");
+        assert_eq!(mask.len(), MODEL_SIZE * MODEL_SIZE);
     }
 }
