@@ -6,6 +6,7 @@
 // Keep the existing application module layout until the platform audit is complete.
 #![forbid(unsafe_code)]
 
+#[macro_use]
 #[path = "../../../src/i18n.rs"]
 pub mod i18n;
 #[path = "../../../src/engine/flv.rs"]
