@@ -15,6 +15,7 @@ pub enum Stop {
     Rejected,
     InvalidResult,
     Closed,
+    PortalConnectionLost,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -173,6 +174,30 @@ impl SessionGate {
         Progress::Stopped(Stop::Closed)
     }
 
+    /// Apply a NameOwnerChanged signal with its bus-assigned sender. The
+    /// adapter must also verify the daemon's object path, interface and member.
+    pub fn owner_changed(&mut self, sender: &str, name: &str, old: &str, new: &str) -> Progress {
+        if sender != "org.freedesktop.DBus"
+            || name != "org.freedesktop.portal.Desktop"
+            || old != self.portal_owner
+            || old == new
+        {
+            return Progress::Ignored;
+        }
+        self.connection_lost()
+    }
+
+    /// Call on session bus disconnection or if ownership cannot be confirmed.
+    /// A replacement owner must use a new, user-initiated session.
+    pub fn connection_lost(&mut self) -> Progress {
+        self.pending = None;
+        self.created = None;
+        self.selected = false;
+        self.granted = false;
+        self.stopped = true;
+        Progress::Stopped(Stop::PortalConnectionLost)
+    }
+
     /// Grant gates a later OpenPipeWireRemote call; it does not prove capture.
     pub fn may_open_remote(&self) -> bool {
         self.granted && !self.stopped
@@ -311,5 +336,51 @@ mod tests {
             assert!(SessionGate::new(":1.9", name).is_none());
         }
         assert!(SessionGate::new(":1.9", PORTAL).is_some());
+    }
+    #[test]
+    fn losing_portal_owner_revokes_a_grant_and_does_not_rearm() {
+        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        selected(&mut gate);
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(
+            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            Progress::StreamsGranted
+        );
+        let service = "org.freedesktop.portal.Desktop";
+        let bus = "org.freedesktop.DBus";
+        for (sender, name, old, new) in [
+            (":1.45", service, PORTAL, ""),
+            (bus, "org.example.Other", PORTAL, ""),
+            (bus, service, ":1.23", ""),
+            (bus, service, PORTAL, PORTAL),
+        ] {
+            assert_eq!(
+                gate.owner_changed(sender, name, old, new),
+                Progress::Ignored
+            );
+            assert!(gate.may_open_remote());
+        }
+        assert_eq!(
+            gate.owner_changed(bus, service, PORTAL, ":1.43"),
+            Progress::Stopped(Stop::PortalConnectionLost)
+        );
+        assert!(!gate.may_open_remote());
+        assert!(!gate.arm(Stage::CreateSession, CREATE));
+    }
+
+    #[test]
+    fn disconnect_while_pending_ignores_late_success() {
+        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        selected(&mut gate);
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(
+            gate.connection_lost(),
+            Progress::Stopped(Stop::PortalConnectionLost)
+        );
+        assert_eq!(
+            gate.response(PORTAL, START, 0, ResultPayload::Started { stream_count: 1 }),
+            Progress::Ignored
+        );
+        assert!(!gate.may_open_remote());
     }
 }

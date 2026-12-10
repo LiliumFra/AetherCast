@@ -82,3 +82,7 @@ The portable Rust gate models the asynchronous [portal request response](https:/
 ### Linux: bind the ScreenCast gate to D-Bus identity
 
 The gate binds modern Request and Session handles to the calling connection and ignores Response/Closed signals whose bus-assigned sender is not the unique portal owner. The adapter must obtain these names from the same bus, subscribe before calls, correlate returned handles and discard grants after disconnect or an owner change. Legacy handle remapping is not implemented. References: [XDG request handles](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html) and [D-Bus connection names](https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-names-bus). This is portable Linux logic; it does not open a live portal, PipeWire, Windows or macOS capture.
+
+### Linux: revoke ScreenCast after the portal loses ownership
+
+The local sequencing gate explicitly invalidates pending requests and granted sessions if the authenticated D-Bus daemon reports a replacement for the bound portal owner, or if the bus disconnects. It cannot be rearmed. The future adapter must authenticate the event headers, confirm ownership before use and stop already-open streams when notified. The gate does not connect to the bus or stop a real stream yet. See the [D-Bus NameOwnerChanged interface](https://dbus.freedesktop.org/doc/dbus-specification.html#bus-messages-name-owner-changed).
