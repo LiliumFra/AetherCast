@@ -22,6 +22,12 @@ impl Interleaver{
         if i==0{self.video.push_back(packet)}else{self.audio.push_back(packet)}
         Ok(())
     }
+    /// Buffered media duration across both tracks (not network RTT).
+    pub fn pending_span_ms(&self)->u32{
+        let oldest=self.video.front().into_iter().chain(self.audio.front()).map(|p|p.ts_ms).min();
+        let newest=self.video.back().into_iter().chain(self.audio.back()).map(|p|p.ts_ms).max();
+        match(oldest,newest){(Some(a),Some(b))=>b.saturating_sub(a),_=>0}
+    }
     /// While streaming, hold packets until both tracks can establish order.
     /// At finalization both producers have ended, so drain every packet.
     pub fn pop(&mut self,finished:bool)->Option<MediaPacket>{
@@ -68,6 +74,7 @@ mod tests{
         let mut q=Interleaver::new(true);
         for t in 0..2048{q.push(packet(PacketKind::Video,t,false)).unwrap();}
         assert_eq!(q.push(packet(PacketKind::Video,2048,false)),Err(QueueError::Capacity));
+        assert_eq!(q.pending_span_ms(),2047);
         let mut q=Interleaver::new(false);
         q.push(packet(PacketKind::Video,0,false)).unwrap();
         assert!(q.pop(false).is_some());
