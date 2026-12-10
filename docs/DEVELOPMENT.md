@@ -1,6 +1,18 @@
-# Development
+# AetherCast development
 
-Requires macOS 14 or later and stable Rust.
+> The macOS instructions below describe the inherited implementation, not a branded AetherCast release. Windows desktop support is under development. See the [port status and backlog](https://github.com/LiliumFra/AetherCast/blob/port/windows-foundation/docs/WINDOWS_PORT.md).
+
+## Getting started
+
+```sh
+git clone https://github.com/LiliumFra/AetherCast.git
+cd AetherCast
+git remote add upstream https://github.com/midudev/midulive.git
+git switch port/windows-foundation
+cargo test --locked -p aethercast-portable-core
+```
+
+The portable suite tests production protocol, localization and timing code without the Apple media frameworks. The full inherited app requires macOS 14 or later and stable Rust.
 
 ```sh
 cargo run --release          # run
@@ -8,7 +20,7 @@ cargo test                   # tests, including UI tests in a headless window (r
 ./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
 ./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
 ./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
-./scripts/release.sh 0.2.0   # publish a release (see below)
+
 ```
 
 `bundle.sh` signs with the first code-signing identity in your keychain (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
@@ -26,9 +38,11 @@ MIDULIVE_YOUTUBE_CLIENT_SECRET=...
 Environment variables with the same names work too, at build time or at run time. If you create `.env.local` after a build, `touch build.rs`.
 
 - **Twitch**: register an app at [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) with client type **Public** (`http://localhost` works as redirect URL). Sign-in uses the OAuth device code flow.
-- **YouTube**: create an OAuth client of type **Desktop app** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and add your account as a test user. The secret of a desktop client is not confidential. It can also be set in **Settings → Stream**. The live chat is polled (5 quota units per request, 10,000 a day by default): every 4 s while busy, up to 12 s when quiet.
+- **YouTube**: create an OAuth client of type **Desktop app** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and add your account as a test user. A desktop OAuth client is a public client: its embedded client secret cannot be treated as confidential. Use separate AetherCast credentials and PKCE; never commit access or refresh tokens. It can also be set in **Settings → Stream**. The live chat is polled (5 quota units per request, 10,000 a day by default): every 4 s while busy, up to 12 s when quiet.
 
-## Releases
+## Releases (upstream reference only)
+
+**Do not publish using these commands from AetherCast.** The inherited release workflow is restricted to the original upstream repository until AetherCast has its own packaging, branding and verification gates. These commands are retained as reference.
 
 ```sh
 ./scripts/release.sh 0.2.0       # set the version, commit "chore(release): v0.2.0" and push
@@ -39,7 +53,9 @@ The release commit triggers [`.github/workflows/release.yml`](../.github/workflo
 
 Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
 
-## Website
+## Website (upstream reference only)
+
+**Do not deploy the inherited Cloudflare configuration.** It describes the upstream site, not an AetherCast service. Configure an independent project and credentials before any deployment.
 
 [`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/wrangler.jsonc`](../web/wrangler.jsonc)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
 
