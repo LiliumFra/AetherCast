@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">AetherCast: an A cut by a broadcast beam</title>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="#111D28" stroke="#385161" stroke-width="2"/>
+  <path fill="#82F4CE" d="M27 94 54 36c2-5 6-8 10-8s8 3 10 8l27 58H85L64 48 43 94Z"/>
+  <path fill="#FFB86D" d="M46 78 86 62l7 14-52 7Z"/>
+</svg>
