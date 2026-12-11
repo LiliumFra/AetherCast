@@ -139,3 +139,14 @@ non-activation, noninteractive authorization and bounded per-call timeouts.
 This is a point-in-time diagnostic, not a capture grant or proof of stable
 ownership between separate runs. The actual capture adapter must still bind
 its request, session and remote descriptors to one authenticated connection.
+
+### ScreenCast: retiring a cancelled request
+
+The transport can retire only its current request before sending
+`Request.Close`. A delayed timer for a completed or different request cannot
+revoke an active grant. A late successful response cannot revive a retired
+request. The transport must still close known objects on the pinned portal
+owner and start a fresh gate for a fresh user-initiated attempt. This is a
+portable state-machine change, not desktop capture validation.
+
+Reference: [XDG Desktop Portal Request.Close contract](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html#org-freedesktop-portal-request-close).

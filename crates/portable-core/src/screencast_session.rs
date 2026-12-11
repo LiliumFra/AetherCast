@@ -12,6 +12,7 @@ pub enum Stage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
     Cancelled,
+    Abandoned,
     Rejected,
     InvalidResult,
     Closed,
@@ -171,6 +172,23 @@ impl SessionGate {
             self.pending = Some((stage, expected_request.to_owned()));
         }
         correct
+    }
+
+    /// Retire the current request after local cancellation or timeout.
+    /// Call before sending Request.Close: the portal need not send a Response
+    /// after a close. A timer for a different or completed request is ignored.
+    /// The caller must still close any known portal objects on the pinned owner.
+    pub fn abandon_request(&mut self, request: &str) -> Progress {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|(_, path)| path != request)
+        {
+            return Progress::Ignored;
+        }
+        self.pending = None;
+        self.stopped = true;
+        Progress::Stopped(Stop::Abandoned)
     }
 
     /// Route supported D-Bus signals by exact header identity and typed body.
@@ -506,6 +524,38 @@ mod tests {
         );
         assert!(!gate.may_open_remote());
         assert!(!gate.arm(Stage::CreateSession, CREATE));
+    }
+
+    #[test]
+    fn abandoning_only_the_current_request_rejects_late_consent() {
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
+        selected(&mut gate);
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(gate.abandon_request(SELECT), Progress::Ignored);
+        assert_eq!(
+            gate.abandon_request(START),
+            Progress::Stopped(Stop::Abandoned)
+        );
+        assert_eq!(
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
+            Progress::Ignored
+        );
+        assert!(!gate.may_open_remote());
+        assert!(!gate.arm(Stage::Start, START));
+        assert_eq!(gate.abandon_request(START), Progress::Ignored);
+    }
+
+    #[test]
+    fn a_stale_request_timer_cannot_cancel_an_existing_stream_grant() {
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
+        selected(&mut gate);
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(
+            gate.response(PORTAL, START, 0, ResultPayload::Started { node_ids: &[21] }),
+            Progress::StreamsGranted
+        );
+        assert_eq!(gate.abandon_request(START), Progress::Ignored);
+        assert!(gate.may_open_remote());
     }
 
     #[test]
