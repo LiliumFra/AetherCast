@@ -114,3 +114,15 @@ pre-call subscriptions, real D-Bus I/O, and PipeWire lifetime handling.
 and [ScreenCast CreateSession](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#createsession)
 describe the expected path and token. No legacy handle remapping, live desktop
 capture, native Windows/macOS tests, or external code imports in this change.
+
+### Linux: preserve stable stream targets on ScreenCast v6+
+
+The gate now takes the version checked on the same bus. Version 1–5 exposes
+legacy node IDs. For v6+ the adapter must supply one optional 64-bit serial
+property per returned stream, preserving order; an omitted, zero, or repeated
+serial rejects the result rather than targeting the legacy node ID. Remote
+grants expose a typed choice. [ScreenCast Start](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#start)
+documents why IDs can be reused, and [PipeWire target.object](https://docs.pipewire.org/group__pw__keys.html)
+documents serial-based targeting. This local validation does not open a socket
+or validate hardware. A live adapter still needs to decode the property from
+the real reply, open an authorized PipeWire remote and stop on revocation.

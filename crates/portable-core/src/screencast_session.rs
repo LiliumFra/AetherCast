@@ -22,7 +22,13 @@ pub enum Stop {
 pub enum ResultPayload<'a> {
     Session(&'a str),
     Selected,
-    Started { node_ids: &'a [u32] },
+    Started {
+        node_ids: &'a [u32],
+    },
+    /// First choice on v6+: one property slot per authorized stream.
+    StartedWithSerials {
+        series: &'a [Option<u64>],
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +73,8 @@ pub struct SessionGate {
     created: Option<String>,
     selected: bool,
     nodes: Vec<u32>,
+    serials: Vec<u64>,
+    portal_version: u32,
     stopped: bool,
 }
 
@@ -98,10 +106,18 @@ fn valid_path(path: &str, namespace: &str, client_component: &str) -> bool {
 }
 
 impl SessionGate {
-    /// Use only the unique names from the connection and GetNameOwner on the same bus.
+    /// Confirm version and unique names on the same connection before creating a gate.
     /// Use a fresh, caller-chosen session_handle_token and send it in CreateSession.
     /// Start a new gate and use fresh tokens after disconnect or a portal owner change.
-    pub fn new(client_name: &str, portal_owner: &str, session_token: &str) -> Option<Self> {
+    pub fn for_version(
+        client_name: &str,
+        portal_owner: &str,
+        session_token: &str,
+        portal_version: u32,
+    ) -> Option<Self> {
+        if portal_version == 0 {
+            return None;
+        }
         let client_component = unique_name(client_name)?.replace('.', "_");
         unique_name(portal_owner)?;
         if client_name == portal_owner || !object_component(&client_component) {
@@ -124,6 +140,8 @@ impl SessionGate {
             created: None,
             selected: false,
             nodes: Vec::new(),
+            serials: Vec::new(),
+            portal_version,
             stopped: false,
         })
     }
@@ -133,6 +151,7 @@ impl SessionGate {
         if self.pending.is_some()
             || self.stopped
             || !self.nodes.is_empty()
+            || !self.serials.is_empty()
             || self.used_requests.iter().any(|p| p == expected_request)
             || !valid_path(
                 expected_request,
@@ -212,7 +231,7 @@ impl SessionGate {
                 Progress::SourcesSelected
             }
             (Stage::Start, ResultPayload::Started { node_ids })
-                if !node_ids.is_empty() && node_ids.len() <= 64 =>
+                if self.portal_version < 6 && !node_ids.is_empty() && node_ids.len() <= 64 =>
             {
                 // 0 is the PipeWire core; u32::MAX is a wildcard, not a node.
                 // Avoid handing duplicate sources to the caller.
@@ -225,6 +244,18 @@ impl SessionGate {
                     return Progress::Stopped(Stop::InvalidResult);
                 }
                 self.nodes.extend_from_slice(node_ids);
+                Progress::StreamsGranted
+            }
+            (Stage::Start, ResultPayload::StartedWithSerials { series })
+                if self.portal_version >= 6 && !series.is_empty() && series.len() <= 64 =>
+            {
+                if series.iter().enumerate().any(|(i, serial)| {
+                    matches!(serial, None | Some(0)) || series[..i].contains(serial)
+                }) {
+                    self.stopped = true;
+                    return Progress::Stopped(Stop::InvalidResult);
+                }
+                self.serials.extend(series.iter().flatten().copied());
                 Progress::StreamsGranted
             }
             _ => {
@@ -240,6 +271,7 @@ impl SessionGate {
         }
         self.pending = None;
         self.nodes.clear();
+        self.serials.clear();
         self.stopped = true;
         Progress::Stopped(Stop::Closed)
     }
@@ -264,6 +296,7 @@ impl SessionGate {
         self.created = None;
         self.selected = false;
         self.nodes.clear();
+        self.serials.clear();
         self.stopped = true;
         Progress::Stopped(Stop::PortalConnectionLost)
     }
@@ -274,17 +307,24 @@ impl SessionGate {
     }
 
     /// Borrow the current portal owner's capture target. Use the exact session,
-    /// unique owner and granted node IDs; never open an unrestricted remote.
+    /// unique owner and typed stream targets; never open an unrestricted remote.
     /// The adapter must recheck ownership and stop active streams on closure
     /// and disconnection. This describes the grant, not a connection or FD.
     pub fn remote_grant(&self) -> Option<RemoteGrant<'_>> {
-        if self.stopped || self.nodes.is_empty() {
+        if self.stopped {
             return None;
         }
+        let targets = if !self.serials.is_empty() {
+            StreamTargets::Serials(&self.serials)
+        } else if !self.nodes.is_empty() {
+            StreamTargets::LegacyNodeIds(&self.nodes)
+        } else {
+            return None;
+        };
         Some(RemoteGrant {
             portal_owner: &self.portal_owner,
             session: self.created.as_deref()?,
-            node_ids: &self.nodes,
+            targets,
         })
     }
 }
@@ -293,7 +333,15 @@ impl SessionGate {
 pub struct RemoteGrant<'a> {
     pub portal_owner: &'a str,
     pub session: &'a str,
-    pub node_ids: &'a [u32],
+    pub targets: StreamTargets<'a>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamTargets<'a> {
+    /// Portal v1–5 only.
+    LegacyNodeIds(&'a [u32]),
+    /// PipeWire object.serial; connect through target.object on v6+.
+    Serials(&'a [u64]),
 }
 
 #[cfg(test)]
@@ -320,7 +368,7 @@ mod tests {
 
     #[test]
     fn unrelated_duplicate_and_wrong_sequence_signals_do_not_grant() {
-        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
         assert!(!gate.arm(Stage::Start, START));
         selected(&mut gate);
         assert!(!gate.arm(Stage::SelectSources, SELECT));
@@ -356,7 +404,7 @@ mod tests {
             (2, 1, Stop::Rejected),
             (0, 0, Stop::InvalidResult),
         ] {
-            let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+            let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
             selected(&mut gate);
             assert!(gate.arm(Stage::Start, START));
             assert_eq!(
@@ -376,7 +424,7 @@ mod tests {
     }
     #[test]
     fn binds_signals_to_portal_owner_and_paths_to_client() {
-        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
         assert!(!gate.arm(
             Stage::CreateSession,
             "/org/freedesktop/portal/desktop/request/1_8/create"
@@ -395,7 +443,7 @@ mod tests {
             ),
             Progress::Stopped(Stop::InvalidResult)
         );
-        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -425,13 +473,13 @@ mod tests {
             ":1/9.8",
             ":1.9",
         ] {
-            assert!(SessionGate::new(":1.9", name, "stream").is_none());
+            assert!(SessionGate::for_version(":1.9", name, "stream", 5).is_none());
         }
-        assert!(SessionGate::new(":1.9", PORTAL, "stream").is_some());
+        assert!(SessionGate::for_version(":1.9", PORTAL, "stream", 5).is_some());
     }
     #[test]
     fn losing_portal_owner_revokes_a_grant_and_does_not_rearm() {
-        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -462,7 +510,7 @@ mod tests {
 
     #[test]
     fn disconnect_while_pending_ignores_late_success() {
-        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "stream", 5).unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -482,7 +530,7 @@ mod stream_target_tests {
     use super::*;
 
     fn started(nodes: &[u32]) -> (SessionGate, Progress) {
-        let mut gate = SessionGate::new(":1.7", ":1.8", "target").unwrap();
+        let mut gate = SessionGate::for_version(":1.7", ":1.8", "target", 5).unwrap();
         let request = |token| format!("/org/freedesktop/portal/desktop/request/1_7/{token}");
         let session = "/org/freedesktop/portal/desktop/session/1_7/target";
         for (stage, token, payload, expected) in [
@@ -525,7 +573,7 @@ mod stream_target_tests {
             grant.session,
             "/org/freedesktop/portal/desktop/session/1_7/target"
         );
-        assert_eq!(grant.node_ids, &[42, 7, 8]);
+        assert_eq!(grant.targets, StreamTargets::LegacyNodeIds(&[42, 7, 8]));
         let session = grant.session.to_owned();
         assert_eq!(
             gate.closed(":1.8", &session),
@@ -555,7 +603,7 @@ mod header_tests {
         const SELECT: &str = "/org/freedesktop/portal/desktop/request/1_9/select";
         const START: &str = "/org/freedesktop/portal/desktop/request/1_9/start";
         const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_9/grant";
-        let mut gate = SessionGate::new(":1.9", SEND, "grant").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", SEND, "grant", 5).unwrap();
         let create = SignalHeader {
             sender: SEND,
             path: CREATE,
@@ -653,7 +701,10 @@ mod header_tests {
                 gate.handle_signal(wrong, changed.clone()),
                 Progress::Ignored
             );
-            assert_eq!(gate.remote_grant().unwrap().node_ids, &[90]);
+            assert_eq!(
+                gate.remote_grant().unwrap().targets,
+                StreamTargets::LegacyNodeIds(&[90])
+            );
         }
         assert_eq!(
             gate.handle_signal(bus, changed),
@@ -672,8 +723,8 @@ mod token_tests {
 
     #[test]
     fn only_the_requested_session_handle_is_accepted() {
-        assert!(SessionGate::new(":1.9", PORTAL, "bad/token").is_none());
-        let mut gate = SessionGate::new(":1.9", PORTAL, "expected").unwrap();
+        assert!(SessionGate::for_version(":1.9", PORTAL, "bad/token", 5).is_none());
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "expected", 5).unwrap();
         assert!(gate.arm(Stage::CreateSession, CREATE));
         assert_eq!(
             gate.response(
@@ -688,7 +739,7 @@ mod token_tests {
     }
     #[test]
     fn request_handles_are_not_reused_within_a_session() {
-        let mut gate = SessionGate::new(":1.9", PORTAL, "expected").unwrap();
+        let mut gate = SessionGate::for_version(":1.9", PORTAL, "expected", 5).unwrap();
         assert!(gate.arm(Stage::CreateSession, CREATE));
         assert_eq!(
             gate.response(PORTAL, CREATE, 0, ResultPayload::Session(SESSION)),
@@ -699,5 +750,75 @@ mod token_tests {
             Stage::SelectSources,
             "/org/freedesktop/portal/desktop/request/1_9/select"
         ));
+    }
+}
+
+#[cfg(test)]
+mod serial_tests {
+    use super::*;
+    const CREATE: &str = "/org/freedesktop/portal/desktop/request/1_9/c";
+    const SELECT: &str = "/org/freedesktop/portal/desktop/request/1_9/s";
+    const START: &str = "/org/freedesktop/portal/desktop/request/1_9/t";
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_9/seq";
+
+    fn start(version: u32, result: ResultPayload<'_>) -> (SessionGate, Progress) {
+        let mut gate = SessionGate::for_version(":1.9", ":1.42", "seq", version).unwrap();
+        for (step, path, payload) in [
+            (
+                Stage::CreateSession,
+                CREATE,
+                ResultPayload::Session(SESSION),
+            ),
+            (Stage::SelectSources, SELECT, ResultPayload::Selected),
+        ] {
+            assert!(gate.arm(step, path));
+            assert!(!matches!(
+                gate.response(":1.42", path, 0, payload),
+                Progress::Stopped(_)
+            ));
+        }
+        assert!(gate.arm(Stage::Start, START));
+        let p = gate.response(":1.42", START, 0, result);
+        (gate, p)
+    }
+
+    #[test]
+    fn v6_keeps_full_serial_and_never_falls_back_to_a_reusable_node_id() {
+        let n = 1_u64 << 40;
+        let (g, p) = start(
+            6,
+            ResultPayload::StartedWithSerials {
+                series: &[Some(n), Some(n + 1)],
+            },
+        );
+        assert_eq!(p, Progress::StreamsGranted);
+        assert_eq!(
+            g.remote_grant().unwrap().targets,
+            StreamTargets::Serials(&[n, n + 1])
+        );
+        for bad in [
+            ResultPayload::Started { node_ids: &[42] },
+            ResultPayload::StartedWithSerials {
+                series: &[Some(n), None],
+            },
+            ResultPayload::StartedWithSerials {
+                series: &[Some(n), Some(n)],
+            },
+            ResultPayload::StartedWithSerials { series: &[Some(0)] },
+        ] {
+            let (g, p) = start(6, bad);
+            assert_eq!(p, Progress::Stopped(Stop::InvalidResult));
+            assert!(g.remote_grant().is_none());
+        }
+    }
+    #[test]
+    fn older_portal_uses_the_legacy_contract() {
+        assert!(SessionGate::for_version(":1.9", ":1.42", "seq", 0).is_none());
+        let (g, p) = start(5, ResultPayload::Started { node_ids: &[42] });
+        assert_eq!(p, Progress::StreamsGranted);
+        assert_eq!(
+            g.remote_grant().unwrap().targets,
+            StreamTargets::LegacyNodeIds(&[42])
+        );
     }
 }
