@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-const REPO: &str = "https://github.com/midudev/midulive";
+const REPO: &str = "https://github.com/LiliumFra/AetherCast";
 
 pub fn open(window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
@@ -33,14 +33,15 @@ fn body(cx: &App) -> Div {
         .child(
             v_flex()
                 .items_center()
-                .child(div().text_lg().font_semibold().child("Midulive"))
+                .child(div().text_lg().font_semibold().child("AetherCast"))
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(trf!("Versión {} · por midudev", "Version {} · by midudev", env!("CARGO_PKG_VERSION"))),
+                        .child(trf!("Versión {}", "Version {}", env!("CARGO_PKG_VERSION"))),
                 ),
         )
+        .child(div().text_sm().child("Based on Midulive by midudev (https://github.com/midudev/midulive)"))
         .child(div().text_sm().child("Copyright © 2026 Miguel Ángel Durán (midudev)"))
         .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
             "Software libre: puedes redistribuirlo y modificarlo según la GNU General Public License versión 3, \
@@ -59,7 +60,7 @@ fn body(cx: &App) -> Div {
                 .child(link(
                     "about-third-party",
                     tr("Licencias de terceros", "Third-party licenses"),
-                    format!("{REPO}/blob/main/THIRD_PARTY_LICENSES.md"),
+                    format!("{REPO}/blob/integration/ngl-linux/THIRD_PARTY_LICENSES.md"),
                 )),
         )
 }

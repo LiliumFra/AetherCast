@@ -79,7 +79,7 @@ macro_rules! trf {
 /// ninguno de los dos, inglés.
 #[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();
         let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
         prefers_english(codes.iter().map(String::as_str))

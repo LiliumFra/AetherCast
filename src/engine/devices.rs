@@ -314,11 +314,7 @@ pub struct WindowInfo {
     pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct DeviceInfo {
-    pub id: String,
-    pub name: String,
-}
+pub use platform::audio_devices::DeviceInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareableContent {
@@ -369,7 +365,7 @@ pub fn list_shareable() -> ShareableContent {
 /// `CGDirectDisplayID`. AppKit sólo se consulta en el hilo principal; fuera de él, vacío.
 pub fn display_names() -> HashMap<u32, String> {
     let Some(mtm) = MainThreadMarker::new() else { return HashMap::new() };
-    objc2::rc::autoreleasepool(|_| {
+    platform::autoreleasepool(|| {
         let key = NSString::from_str("NSScreenNumber");
         NSScreen::screens(mtm)
             .iter()
@@ -790,7 +786,7 @@ impl AvCapture {
                 let stall = if video { take_fault("camera-stall", &CAMERA_STALL) } else { take_fault("mic-stall", &MIC_STALL) };
                 let stall_at = stall.map(|after| Instant::now() + after);
                 let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, health: None });
-                let session = objc2::rc::autoreleasepool(|_| {
+                let session = platform::autoreleasepool(|| {
                     CaptureSession::build(
                         video,
                         canvas,

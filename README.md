@@ -75,3 +75,9 @@ cargo run --locked -p aethercast-windows-platform --features studio-ui --example
 ```
 
 See [Windows port guide](docs/WINDOWS_PORT.md#phase-13-windows-ui-integration-branch-experimental). No complete Windows studio release is available.
+
+### Platform integration sources
+
+See [platform upstream refs and validation limits](docs/PLATFORM-SOURCES.md).
+The Linux and Windows integrations are experimental and remain separate from
+stable `main`.
