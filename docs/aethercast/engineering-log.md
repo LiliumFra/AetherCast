@@ -150,3 +150,13 @@ owner and start a fresh gate for a fresh user-initiated attempt. This is a
 portable state-machine change, not desktop capture validation.
 
 Reference: [XDG Desktop Portal Request.Close contract](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html#org-freedesktop-portal-request-close).
+
+### Baseline AVC: reject ambiguous parameter sets
+
+The Windows streaming path emits an avcC containing one SPS and one PPS.
+The shared packetizer now rejects distinct parameter sets of the same kind
+within a single header or access unit instead of silently choosing the last.
+Byte-identical repeats still work. A rejected unit does not change the
+active configuration; an unambiguous header can still update it. This
+does not claim support for multiple parameter-set IDs. Reference:
+[Microsoft H.264 encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/media-foundation-h-264-video-encoder).
