@@ -34,6 +34,30 @@ pub enum Progress {
     Stopped(Stop),
 }
 
+/// Normalized metadata from a signal received on the same authenticated bus
+/// as the gate. The adapter must decode these fields from the message header.
+#[derive(Clone, Copy, Debug)]
+pub struct SignalHeader<'a> {
+    pub sender: &'a str,
+    pub path: &'a str,
+    pub interface: &'a str,
+    pub member: &'a str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SignalBody<'a> {
+    Response {
+        status: u32,
+        result: ResultPayload<'a>,
+    },
+    Closed,
+    OwnerChanged {
+        name: &'a str,
+        old: &'a str,
+        new: &'a str,
+    },
+}
+
 pub struct SessionGate {
     client_component: String,
     portal_owner: String,
@@ -113,6 +137,29 @@ impl SessionGate {
             self.pending = Some((stage, expected_request.to_owned()));
         }
         correct
+    }
+
+    /// Route supported D-Bus signals by exact header identity and typed body.
+    /// Unrelated messages must not consume a pending request or revoke a grant.
+    pub fn handle_signal(&mut self, header: SignalHeader<'_>, body: SignalBody<'_>) -> Progress {
+        match (header.interface, header.member, body) {
+            (
+                "org.freedesktop.portal.Request",
+                "Response",
+                SignalBody::Response { status, result },
+            ) => self.response(header.sender, header.path, status, result),
+            ("org.freedesktop.portal.Session", "Closed", SignalBody::Closed) => {
+                self.closed(header.sender, header.path)
+            }
+            (
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                SignalBody::OwnerChanged { name, old, new },
+            ) if header.path == "/org/freedesktop/DBus" => {
+                self.owner_changed(header.sender, name, old, new)
+            }
+            _ => Progress::Ignored,
+        }
     }
 
     pub fn response(
@@ -484,5 +531,123 @@ mod stream_target_tests {
             assert_eq!(result, Progress::Stopped(Stop::InvalidResult));
             assert!(gate.remote_grant().is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    #[test]
+    fn unrelated_headers_cannot_consume_reply_or_revoke_session() {
+        const SEND: &str = ":1.42";
+        const CREATE: &str = "/org/freedesktop/portal/desktop/request/1_9/create";
+        const SELECT: &str = "/org/freedesktop/portal/desktop/request/1_9/select";
+        const START: &str = "/org/freedesktop/portal/desktop/request/1_9/start";
+        const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_9/grant";
+        let mut gate = SessionGate::new(":1.9", SEND).unwrap();
+        let create = SignalHeader {
+            sender: SEND,
+            path: CREATE,
+            interface: "org.freedesktop.portal.Request",
+            member: "Response",
+        };
+        let body = SignalBody::Response {
+            status: 0,
+            result: ResultPayload::Session(SESSION),
+        };
+        assert!(gate.arm(Stage::CreateSession, CREATE));
+        for wrong in [
+            SignalHeader {
+                interface: "org.freedesktop.portal.Session",
+                ..create
+            },
+            SignalHeader {
+                member: "Closed",
+                ..create
+            },
+            SignalHeader {
+                sender: ":1.88",
+                ..create
+            },
+            SignalHeader {
+                path: SELECT,
+                ..create
+            },
+        ] {
+            assert_eq!(gate.handle_signal(wrong, body.clone()), Progress::Ignored);
+        }
+        assert_eq!(
+            gate.handle_signal(create, SignalBody::Closed),
+            Progress::Ignored
+        );
+        assert_eq!(gate.handle_signal(create, body), Progress::SessionCreated);
+        assert!(gate.arm(Stage::SelectSources, SELECT));
+        assert_eq!(
+            gate.handle_signal(
+                SignalHeader {
+                    path: SELECT,
+                    ..create
+                },
+                SignalBody::Response {
+                    status: 0,
+                    result: ResultPayload::Selected
+                }
+            ),
+            Progress::SourcesSelected
+        );
+        assert!(gate.arm(Stage::Start, START));
+        assert_eq!(
+            gate.handle_signal(
+                SignalHeader {
+                    path: START,
+                    ..create
+                },
+                SignalBody::Response {
+                    status: 0,
+                    result: ResultPayload::Started { node_ids: &[90] }
+                }
+            ),
+            Progress::StreamsGranted
+        );
+        let bus = SignalHeader {
+            sender: "org.freedesktop.DBus",
+            path: "/org/freedesktop/DBus",
+            interface: "org.freedesktop.DBus",
+            member: "NameOwnerChanged",
+        };
+        let changed = SignalBody::OwnerChanged {
+            name: "org.freedesktop.portal.Desktop",
+            old: SEND,
+            new: ":1.2",
+        };
+        for wrong in [
+            SignalHeader {
+                path: SESSION,
+                ..bus
+            },
+            SignalHeader {
+                member: "NameAcquired",
+                ..bus
+            },
+            SignalHeader {
+                interface: "org.freedesktop.portal.Session",
+                ..bus
+            },
+            SignalHeader {
+                sender: SEND,
+                ..bus
+            },
+        ] {
+            assert_eq!(
+                gate.handle_signal(wrong, changed.clone()),
+                Progress::Ignored
+            );
+            assert_eq!(gate.remote_grant().unwrap().node_ids, &[90]);
+        }
+        assert_eq!(
+            gate.handle_signal(bus, changed),
+            Progress::Stopped(Stop::PortalConnectionLost)
+        );
+        assert!(gate.remote_grant().is_none());
     }
 }
