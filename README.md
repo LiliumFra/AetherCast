@@ -2,7 +2,7 @@
 
 **One studio. Every platform.**
 
-AetherCast is an independent, native Rust streaming and audiovisual production project based on [Midulive](https://github.com/midudev/midulive). Its goal is hardware-accelerated live production on Windows and macOS, with Linux as a future target.
+AetherCast is an independent, native Rust streaming and audiovisual production project based on [Midulive](https://github.com/midudev/midulive). Its goal is hardware-accelerated live production on Windows, Linux and macOS from one codebase.
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 [![Development](https://img.shields.io/badge/status-in%20development-orange.svg)](https://github.com/LiliumFra/AetherCast/pull/1)
@@ -15,7 +15,7 @@ AetherCast is an independent, native Rust streaming and audiovisual production p
 | --- | --- |
 | Windows 10/11 x64 | Native application port in development; portable protocol and native graphics tests passed on Windows Server; H.264-only MP4 round trip passed; integrated monitor/audio recording unverified |
 | macOS 14+ (Apple Silicon) | Upstream source retained; 267 regression tests passed; one telemetry test corrected, retest pending |
-| Linux | Initial portable protocol tests passed; desktop application planned |
+| Linux | Portable core and portal diagnostics; native desktop integration not yet validated |
 | Windows ARM64 | Future target |
 
 ## Product direction
@@ -35,6 +35,7 @@ cargo test --locked -p aethercast-portable-core
 
 The original macOS application can be built for development on macOS 14+ with stable Rust using `cargo run --release -p midulive`. The current binary still uses the upstream name; do not distribute it as AetherCast.
 
+- [Multiplatform integration and upstream provenance](docs/MULTIPLATFORM.md)
 - [Windows port and verification backlog](docs/WINDOWS_PORT.md)
 - [Developer guide](docs/DEVELOPMENT.md)
 - [Inherited macOS user guide](docs/GUIDE.md)
@@ -60,7 +61,7 @@ Experimental software H.264/AAC elementary encoders and an audiovisual RTMP publ
 
 Keep changes small and tested. Preserve working macOS behavior, avoid duplicate implementations and isolate native FFI. Report the OS, hardware, driver version, reproduction steps and relevant logs; remove tokens, stream keys and personal information before sharing logs.
 
-## License and acknowledgments
+## License and attribution
 
 Based on Midulive by midudev (https://github.com/midudev/midulive).
 

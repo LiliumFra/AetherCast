@@ -497,11 +497,11 @@ impl RtmpClient {
         client.wait_result(1.0).context(tr("El servidor rechazó la conexión", "The server rejected the connection"))?;
 
         let key_amf = Amf::str(key);
-        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(2.0), Amf::Null, key_amf.clone()])?;
-        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(3.0), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("releaseStream"), Amf::Number(RELEASE_STREAM_TXN), Amf::Null, key_amf.clone()])?;
+        client.send_command(0, &[Amf::str("FCPublish"), Amf::Number(FC_PUBLISH_TXN), Amf::Null, key_amf.clone()])?;
         client.send_command(0, &[Amf::str("createStream"), Amf::Number(4.0), Amf::Null])?;
         let result = client.wait_result(4.0).context(tr("No se pudo crear el stream", "Could not create the stream"))?;
-        client.stream_id = result.get(3).and_then(Amf::as_f64).unwrap_or(1.0) as u32;
+        client.stream_id = negotiated_stream_id(&result)?;
 
         let sid = client.stream_id;
         client.send_command(sid, &[Amf::str("publish"), Amf::Number(5.0), Amf::Null, key_amf, Amf::str("live")])?;
@@ -674,7 +674,7 @@ impl RtmpClient {
         self.io.socket().set_nonblocking(true)?;
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();
-        let mut result = Ok(());
+        let mut result: Result<()> = Ok(());
         // Cede al envío de audio y vídeo aunque sigan entrando controles.
         for _ in 0..CONTROL_READS_PER_POLL {
             match self.io.read(&mut buf) {
@@ -786,6 +786,18 @@ fn describe_status(cmd: &[Amf]) -> String {
     if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") }
 }
 
+fn negotiated_stream_id(reply: &[Amf]) -> Result<u32> {
+    let id = reply
+        .get(3)
+        .and_then(Amf::as_f64)
+        .filter(|id| (1.0..=f64::from(u32::MAX)).contains(id) && id.fract() == 0.0)
+        .ok_or_else(|| anyhow!("{}", tr("El servidor devolvió un ID de stream inválido", "The server returned an invalid stream ID")))?;
+    Ok(id as u32)
+}
+
+const RELEASE_STREAM_TXN: f64 = 2.0;
+const FC_PUBLISH_TXN: f64 = 3.0;
+
 fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
     let name = cmd.first().and_then(Amf::as_str).unwrap_or("");
     if name == "close" {
@@ -794,6 +806,15 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
     let Some(info) = status_info(cmd) else { return Ok(()) };
     let level = info.get("level").and_then(Amf::as_str).unwrap_or("");
     let code = info.get("code").and_then(Amf::as_str).unwrap_or("");
+    // releaseStream/FCPublish are optional legacy calls. Match the exact
+    // generic failure and their transaction IDs only; do not ignore denial,
+    // publish failures, onStatus errors, or unrelated transaction errors.
+    if name == "_error"
+        && code == "NetConnection.Call.Failed"
+        && matches!(cmd.get(1).and_then(Amf::as_f64), Some(RELEASE_STREAM_TXN | FC_PUBLISH_TXN))
+    {
+        return Ok(());
+    }
     let fatal = level == "error"
         || ["BadName", "Failed", "Rejected", "Denied", "Closed", "InvalidApp"]
             .iter()
@@ -927,6 +948,121 @@ mod tests {
         received.resize(expected.len(), 0);
         peer.read_exact(&mut received).unwrap();
         assert_eq!(received, expected);
+    }
+
+    fn command_status(name: &str, txn: f64, code: &str) -> Vec<Amf> {
+        vec![
+            Amf::str(name),
+            Amf::Number(txn),
+            Amf::Null,
+            Amf::Object(vec![
+                ("level".to_owned(), Amf::str("error")),
+                ("code".to_owned(), Amf::str(code)),
+            ]),
+        ]
+    }
+
+    #[test]
+    fn legacy_generic_failures_do_not_block_create_stream() {
+        let (mut client, mut peer) = loopback_client();
+        let mut wire = Vec::new();
+        for txn in [RELEASE_STREAM_TXN, FC_PUBLISH_TXN] {
+            let mut body = Vec::new();
+            for value in command_status("_error", txn, "NetConnection.Call.Failed") {
+                value.encode(&mut body);
+            }
+            write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        }
+        let mut body = Vec::new();
+        for value in [Amf::str("_result"), Amf::Number(4.0), Amf::Null, Amf::Number(1.0)] {
+            value.encode(&mut body);
+        }
+        write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        peer.write_all(&wire).unwrap();
+        let result = client.wait_result(4.0).unwrap();
+        assert_eq!(result.get(3).and_then(Amf::as_f64), Some(1.0));
+    }
+
+    #[test]
+    fn non_generic_and_unrelated_errors_remain_fatal() {
+        for (kind, txn, code) in [
+            ("_error", 4.0, "NetConnection.Call.Failed"),
+            ("_error", 5.0, "NetConnection.Call.Failed"),
+            ("_error", RELEASE_STREAM_TXN, "NetConnection.Connect.Rejected"),
+            ("onStatus", FC_PUBLISH_TXN, "NetConnection.Call.Failed"),
+        ] {
+            assert!(check_fatal_status(&command_status(kind, txn, code)).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_stream_id_before_publishing() {
+        for invalid in [0.0, -1.0, 0.5, 1.9, f64::NAN, f64::INFINITY, f64::from(u32::MAX) + 1.0] {
+            let cmd = [Amf::str("_result"), Amf::Number(4.0), Amf::Null, Amf::Number(invalid)];
+            assert!(negotiated_stream_id(&cmd).is_err());
+        }
+        assert!(negotiated_stream_id(&[]).is_err());
+        let good = [Amf::str("_result"), Amf::Number(4.0), Amf::Null, Amf::Number(7.0)];
+        assert_eq!(negotiated_stream_id(&good).unwrap(), 7);
+    }
+
+    #[test]
+    fn tcp_publish_uses_the_negotiated_id_after_legacy_errors() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut initial = [0; 1537];
+            socket.read_exact(&mut initial).unwrap();
+            assert_eq!(initial[0], 3);
+            let mut handshake = vec![3];
+            handshake.extend([0; 1536]);
+            handshake.extend(&initial[1..]);
+            socket.write_all(&handshake).unwrap();
+            socket.read_exact(&mut initial[..1536]).unwrap();
+            let mut reader = ChunkReader::default();
+            let mut buf = [0; 4096];
+            let mut seen = Vec::new();
+            while seen.len() < 5 {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                for msg in reader.feed(&buf[..n]).unwrap() {
+                    if msg.type_id != 20 { continue; }
+                    let cmd = amf_decode_all(&msg.payload);
+                    let name = cmd[0].as_str().unwrap();
+                    let transaction = cmd[1].as_f64().unwrap();
+                    let response = match name {
+                        "connect" => vec![Amf::str("_result"), Amf::Number(transaction)],
+                        "releaseStream" | "FCPublish" => command_status("_error", transaction, "NetConnection.Call.Failed"),
+                        "createStream" => vec![Amf::str("_result"), Amf::Number(transaction), Amf::Null, Amf::Number(7.0)],
+                        "publish" => {
+                            assert_eq!(msg.stream_id, 7);
+                            assert_eq!(cmd[3].as_str(), Some("local-fixture"));
+                            vec![Amf::str("onStatus"), Amf::Number(0.0), Amf::Null,
+                                Amf::Object(vec![
+                                    ("level".to_owned(),Amf::str("status")),
+                                    ("code".to_owned(),Amf::str("NetStream.Publish.Start")),
+                                ]),
+                            ]
+                        }
+                        _ => panic!("unexpected local command"),
+                    };
+                    seen.push(name.to_owned());
+                    let mut body = Vec::new();
+                    for value in response { value.encode(&mut body); }
+                    let mut wire = Vec::new();
+                    write_chunks(&mut wire, 3, 20, msg.stream_id, 0, &body, 128);
+                    socket.write_all(&wire).unwrap();
+                }
+            }
+            assert_eq!(seen, ["connect","releaseStream","FCPublish","createStream","publish"]);
+        });
+        let client = RtmpClient::connect(&format!("rtmp://{addr}/live"), "local-fixture", false).unwrap();
+        assert_eq!(client.stream_id, 7);
+        peer.join().unwrap();
     }
 
     #[test]

@@ -37,3 +37,7 @@ pub mod packet_interleave;
 
 #[path = "../../../src/playback_clock.rs"]
 pub mod playback_clock;
+
+pub mod screencast;
+
+pub mod screencast_session;
