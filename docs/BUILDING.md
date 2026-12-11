@@ -29,6 +29,12 @@ open a camera, select a screen, or connect to streaming services.
 | Linux x86_64 | [Linux integration](https://github.com/LiliumFra/AetherCast/tree/integration/ngl-linux) | C/libclang toolchain and development files for PipeWire/SPA, ALSA/PulseAudio, WebKitGTK, V4L2, Vulkan and windowing as required by the donor | Wayland portal with consent and separate X11 run; capture, audio, MP4 and RTMP |
 | macOS ARM64 | Existing native app in [main](https://github.com/LiliumFra/AetherCast/tree/main) | Native build with the Apple SDK; preserve the platform-specific media frameworks | App launch, screen/camera/mic, recording and prior regression suite |
 
+An optional diagnostic for Windows GNU cross-builds: if GPUI reports
+`NotAttempted("x86_64-w64-mingw32-windres")`, provide target Binutils rather than
+dropping the Windows manifest. A resource-only compile can pass before the target
+C compiler, dependencies or application link are available; this does not replace
+native MSVC validation.
+
 For the current Windows and Linux staging applications, the inherited Cargo
 package is named `midulive`. From the checked-out branch on its native host,
 start with `cargo check --locked -p midulive`. Run full builds and tests only

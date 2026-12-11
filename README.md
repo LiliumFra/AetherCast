@@ -11,7 +11,7 @@ application is not yet validated across all three systems, and there are no
 recommended end-user installers.
 
 [Build and test](docs/BUILDING.md) · [Platform integration](docs/MULTIPLATFORM.md) ·
-[Brand assets](docs/BRAND.md) · [License](LICENSE)
+[Brand assets](docs/BRAND.md) · [Project site source](web/) · [License](LICENSE)
 
 ## Platform status
 

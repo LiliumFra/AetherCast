@@ -48,19 +48,16 @@ Environment variables with the same names work too, at build time or at run time
 ./scripts/release.sh --dry-run   # only build and zip the current version in dist/
 ```
 
-The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds the app on a macOS runner, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
+The workflow is retained as a manual reference, not an automatic release route.
+Do not run upstream packaging/signing commands or use upstream credentials for
+AetherCast. See [native build and release gates](BUILDING.md).
 
-Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
+## AetherCast project site
 
-## Website (upstream reference only)
-
-**Do not deploy the inherited Cloudflare configuration.** It describes the upstream site, not an AetherCast service. Configure an independent project and credentials before any deployment.
-
-[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/wrangler.jsonc`](../web/wrangler.jsonc)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
-
-```sh
-cd web && npx wrangler deploy   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
-```
+[`web/`](../web) contains AetherCast's independent, static project page. The
+former upstream site and deployment configuration are no longer shipped in
+this tree. Preview locally using [the web README](../web/README.md). Hosting
+must be configured independently; a commit does not publish a live site.
 
 ## Diagnostics
 

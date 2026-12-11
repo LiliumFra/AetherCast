@@ -1,81 +1,76 @@
 #!/usr/bin/env python3
-"""Genera resources/AppIcon.icns: una antena de emisión en pixel-art sobre el mismo
-cuadrado oscuro redondeado que los iconos de midterm y Mini.
-
-Requiere Pillow e `iconutil` (macOS).  Uso: ./scripts/make-icon.py [preview.png]
-"""
-import subprocess
-import sys
-import tempfile
+"""Render the AetherCast SVG with Inkscape and package desktop icons with Pillow."""
+import argparse
+from io import BytesIO
 from pathlib import Path
+import struct
+import subprocess
+import tempfile
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-SIZE = 1024
-SS = 4  # supersampling para suavizar el borde redondeado
-
-INKS = {
-    "L": (237, 237, 237),  # claro
-    "M": (163, 163, 168),  # gris medio
-    "B": (87, 168, 255),  # acento
+ROOT = Path(__file__).resolve().parent.parent
+BRAND = ROOT / "resources" / "brand"
+SOURCE = BRAND / "aethercast-mark.svg"
+SIZES = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
+ICNS_TYPES = {
+    b"icp4": 16, b"icp5": 32, b"icp6": 64, b"ic07": 128, b"ic08": 256,
+    b"ic09": 512, b"ic10": 1024, b"ic11": 32, b"ic12": 64,
+    b"ic13": 256, b"ic14": 512,
 }
 
-# Punto en directo (acento) con dos ondas a cada lado; la exterior, más tenue.
-ART = [
-    "..M...........M..",
-    ".M.............M.",
-    "M...L.......L...M",
-    "M..L...BBB...L..M",
-    "M..L...BBB...L..M",
-    "M..L...BBB...L..M",
-    "M...L.......L...M",
-    ".M.............M.",
-    "..M...........M..",
-]
-PITCH = 38
-CELL = PITCH - 4
+
+def png_bytes(img):
+    stream = BytesIO()
+    img.save(stream, format="PNG", optimize=True)
+    return stream.getvalue()
 
 
-def draw() -> Image.Image:
-    s = SIZE * SS
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    # Cuerpo: rejilla de iconos de macOS (cuadrado de 824 con 100 de margen), como midterm.
-    d.rounded_rectangle(
-        (100 * SS, 100 * SS, 924 * SS - 1, 924 * SS - 1),
-        radius=185 * SS,
-        fill=(11, 11, 11, 255),
-        outline=(41, 41, 41, 255),
-        width=6 * SS,
+def write_icons(target, images):
+    sizes = (16, 24, 32, 48, 64, 128, 256)
+    directory_offset = 6 + 16 * len(sizes)
+    entries, payload = [], []
+    for size in sizes:
+        png = png_bytes(images[size])
+        encoded_size = size % 256  # ICO encodes 256px as zero.
+        entries.append(struct.pack("<BBBBHHII", encoded_size, encoded_size, 0, 0, 1, 32, len(png), directory_offset))
+        payload.append(png)
+        directory_offset += len(png)
+    target.joinpath("aethercast.ico").write_bytes(
+        struct.pack("<HHH", 0, 1, len(sizes)) + b"".join(entries + payload)
     )
-    width = PITCH * (len(ART[0]) - 1) + CELL
-    height = PITCH * (len(ART) - 1) + CELL
-    ox, oy = (SIZE - width) // 2, (SIZE - height) // 2
-    for r, row in enumerate(ART):
-        for c, ch in enumerate(row):
-            if ch in INKS:
-                x, y = (ox + c * PITCH) * SS, (oy + r * PITCH) * SS
-                d.rectangle((x, y, x + CELL * SS - 1, y + CELL * SS - 1), fill=INKS[ch])
-    return img.resize((SIZE, SIZE), Image.LANCZOS)
+    images[256].save(target / "aethercast-256.png", optimize=True)
+    chunks = []
+    png_by_size = {size: png_bytes(images[size]) for size in set(ICNS_TYPES.values())}
+    for code, size in ICNS_TYPES.items():
+        png = png_by_size[size]
+        chunks.append(code + struct.pack(">I", 8 + len(png)) + png)
+    body = b"".join(chunks)
+    target.joinpath("AppIcon.icns").write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parent.parent
-    master = draw()
-    if len(sys.argv) > 1:  # vista previa: ./scripts/make-icon.py preview.png
-        master.save(sys.argv[1])
-        return
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, help="stage all icon outputs in this directory")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        iconset = Path(tmp) / "AppIcon.iconset"
-        iconset.mkdir()
-        for size in (16, 32, 128, 256, 512):
-            for scale in (1, 2):
-                px = size * scale
-                img = master if px == SIZE else master.resize((px, px), Image.LANCZOS)
-                img.save(iconset / f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png")
-        out = root / "resources" / "AppIcon.icns"
-        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out)], check=True)
-        print(f"Listo: {out}")
+        images = {}
+        for size in SIZES:
+            png = Path(tmp) / f"{size}.png"
+            subprocess.run(
+                ["inkscape", str(SOURCE), f"--export-width={size}", f"--export-height={size}",
+                 f"--export-filename={png}"],
+                check=True,
+            )
+            with Image.open(png) as image:
+                images[size] = image.convert("RGBA")
+        target = args.output_dir or Path(tmp)
+        target.mkdir(parents=True, exist_ok=True)
+        write_icons(target, images)
+        if args.output_dir is None:
+            for filename in ("aethercast.ico", "aethercast-256.png"):
+                (BRAND / filename).write_bytes((target / filename).read_bytes())
+            (ROOT / "resources" / "AppIcon.icns").write_bytes((target / "AppIcon.icns").read_bytes())
 
 
 if __name__ == "__main__":
