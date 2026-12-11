@@ -126,3 +126,16 @@ documents why IDs can be reused, and [PipeWire target.object](https://docs.pipew
 documents serial-based targeting. This local validation does not open a socket
 or validate hardware. A live adapter still needs to decode the property from
 the real reply, open an authorized PipeWire remote and stop on revocation.
+
+### Linux: audit one ScreenCast owner per capability sample
+
+The read-only diagnostic resolves the portal's current unique owner with
+[GetNameOwner](https://dbus.freedesktop.org/doc/dbus-specification.html#bus-messages-get-name-owner),
+sends all property calls to that owner, and checks the well-known name again
+before displaying capabilities. A malformed result or owner mismatch fails the
+probe without publishing partially read capabilities. The calls retain
+[busctl](https://www.freedesktop.org/software/systemd/man/latest/busctl.html)
+non-activation, noninteractive authorization and bounded per-call timeouts.
+This is a point-in-time diagnostic, not a capture grant or proof of stable
+ownership between separate runs. The actual capture adapter must still bind
+its request, session and remote descriptors to one authenticated connection.

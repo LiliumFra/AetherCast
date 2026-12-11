@@ -2,6 +2,21 @@
 //! Inspect an already-running ScreenCast portal without starting a session.
 #[cfg(any(target_os = "linux", test))]
 mod model {
+    pub fn unique_owner(line: &[u8]) -> Option<&str> {
+        let text = std::str::from_utf8(line).ok()?.trim_ascii();
+        let quoted = text.strip_prefix("s \"")?.strip_suffix('"')?;
+        let name = quoted.strip_prefix(':')?;
+        (quoted.len() <= 255
+            && name.contains('.')
+            && name.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            }))
+        .then_some(quoted)
+    }
+
     pub fn uint_property(line: &[u8]) -> Option<u32> {
         let mut fields = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
         if fields.next()? != "v" || fields.next()? != "u" {
@@ -36,6 +51,21 @@ mod model {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn only_accepts_a_bus_assigned_unique_name() {
+            assert_eq!(unique_owner(b"s \":1.42\"\n"), Some(":1.42"));
+            for bad in [
+                b"s \"org.freedesktop.portal.Desktop\"".as_slice(),
+                b"s \":1.42\" extra",
+                b"s \":1\\.42\"",
+                b"s \":1..42\"",
+                b"s \":148\"",
+                b"v s \":1.42\"",
+            ] {
+                assert_eq!(unique_owner(bad), None, "{bad:?}");
+            }
+        }
 
         #[test]
         fn distinguishes_zero_and_known_bits() {
@@ -84,7 +114,7 @@ mod model {
 }
 
 #[cfg(target_os = "linux")]
-fn read_property(name: &str) -> Option<u32> {
+fn bus_call(args: &[&str]) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
     let output = Command::new("busctl")
         .args([
@@ -94,19 +124,39 @@ fn read_property(name: &str) -> Option<u32> {
             "--no-pager",
             "--allow-interactive-authorization=no",
             "call",
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.DBus.Properties",
-            "Get",
-            "ss",
-            "org.freedesktop.portal.ScreenCast",
-            name,
         ])
+        .args(args)
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    output.status.success().then_some(())?;
-    model::uint_property(&output.stdout)
+    output.status.success().then_some(output.stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn portal_owner() -> Option<String> {
+    let output = bus_call(&[
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+        "s",
+        "org.freedesktop.portal.Desktop",
+    ])?;
+    model::unique_owner(&output).map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn read_property(owner: &str, name: &str) -> Option<u32> {
+    let output = bus_call(&[
+        owner,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        "ss",
+        "org.freedesktop.portal.ScreenCast",
+        name,
+    ])?;
+    model::uint_property(&output)
 }
 
 #[cfg(target_os = "linux")]
@@ -114,16 +164,20 @@ fn main() -> std::process::ExitCode {
     use aethercast_portable_core::screencast::{CursorMode, validate_selection};
     use std::process::ExitCode;
 
-    let Some(version) = read_property("version").filter(|&v| v > 0) else {
+    let Some(owner) = portal_owner() else {
+        eprintln!("ScreenCast not verified: no identifiable running portal.");
+        return ExitCode::FAILURE;
+    };
+    let Some(version) = read_property(&owner, "version").filter(|&v| v > 0) else {
         eprintln!("ScreenCast not verified: interface version unavailable or invalid.");
         return ExitCode::FAILURE;
     };
-    let Some(source_bits) = read_property("AvailableSourceTypes") else {
+    let Some(source_bits) = read_property(&owner, "AvailableSourceTypes") else {
         eprintln!("ScreenCast not verified: advertised source types unavailable or invalid.");
         return ExitCode::FAILURE;
     };
     let cursor_bits = if version >= 2 {
-        let Some(bits) = read_property("AvailableCursorModes") else {
+        let Some(bits) = read_property(&owner, "AvailableCursorModes") else {
             eprintln!("ScreenCast not verified: advertised cursor modes unavailable or invalid.");
             return ExitCode::FAILURE;
         };
@@ -131,6 +185,10 @@ fn main() -> std::process::ExitCode {
     } else {
         None
     };
+    if portal_owner().as_deref() != Some(owner.as_str()) {
+        eprintln!("ScreenCast not verified: portal owner changed during inspection.");
+        return ExitCode::FAILURE;
+    }
     let sources = model::Sources::from(source_bits);
     println!("ScreenCast interface version: {version}.");
     println!(
