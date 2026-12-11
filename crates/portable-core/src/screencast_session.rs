@@ -61,6 +61,8 @@ pub enum SignalBody<'a> {
 pub struct SessionGate {
     client_component: String,
     portal_owner: String,
+    expected_session: String,
+    used_requests: Vec<String>,
     pending: Option<(Stage, String)>,
     created: Option<String>,
     selected: bool,
@@ -97,15 +99,26 @@ fn valid_path(path: &str, namespace: &str, client_component: &str) -> bool {
 
 impl SessionGate {
     /// Use only the unique names from the connection and GetNameOwner on the same bus.
-    /// Start a new gate after disconnect or a portal owner change; never transfer a grant.
-    pub fn new(client_name: &str, portal_owner: &str) -> Option<Self> {
+    /// Use a fresh, caller-chosen session_handle_token and send it in CreateSession.
+    /// Start a new gate and use fresh tokens after disconnect or a portal owner change.
+    pub fn new(client_name: &str, portal_owner: &str, session_token: &str) -> Option<Self> {
         let client_component = unique_name(client_name)?.replace('.', "_");
         unique_name(portal_owner)?;
         if client_name == portal_owner || !object_component(&client_component) {
             return None;
         }
+        let namespace = "/org/freedesktop/portal/desktop/session/";
+        if session_token.len() > 256 || !object_component(session_token) {
+            return None;
+        }
+        let expected_session = format!("{namespace}{client_component}/{session_token}");
+        if expected_session.len() > 256 {
+            return None;
+        }
         Some(Self {
             client_component,
+            expected_session,
+            used_requests: Vec::new(),
             portal_owner: portal_owner.to_owned(),
             pending: None,
             created: None,
@@ -120,6 +133,7 @@ impl SessionGate {
         if self.pending.is_some()
             || self.stopped
             || !self.nodes.is_empty()
+            || self.used_requests.iter().any(|p| p == expected_request)
             || !valid_path(
                 expected_request,
                 "/org/freedesktop/portal/desktop/request/",
@@ -134,6 +148,7 @@ impl SessionGate {
             Stage::Start => self.selected,
         };
         if correct {
+            self.used_requests.push(expected_request.to_owned());
             self.pending = Some((stage, expected_request.to_owned()));
         }
         correct
@@ -187,11 +202,7 @@ impl SessionGate {
         }
         match (stage, payload) {
             (Stage::CreateSession, ResultPayload::Session(path))
-                if valid_path(
-                    path,
-                    "/org/freedesktop/portal/desktop/session/",
-                    &self.client_component,
-                ) =>
+                if path == self.expected_session =>
             {
                 self.created = Some(path.to_owned());
                 Progress::SessionCreated
@@ -309,7 +320,7 @@ mod tests {
 
     #[test]
     fn unrelated_duplicate_and_wrong_sequence_signals_do_not_grant() {
-        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
         assert!(!gate.arm(Stage::Start, START));
         selected(&mut gate);
         assert!(!gate.arm(Stage::SelectSources, SELECT));
@@ -345,7 +356,7 @@ mod tests {
             (2, 1, Stop::Rejected),
             (0, 0, Stop::InvalidResult),
         ] {
-            let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+            let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
             selected(&mut gate);
             assert!(gate.arm(Stage::Start, START));
             assert_eq!(
@@ -365,7 +376,7 @@ mod tests {
     }
     #[test]
     fn binds_signals_to_portal_owner_and_paths_to_client() {
-        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
         assert!(!gate.arm(
             Stage::CreateSession,
             "/org/freedesktop/portal/desktop/request/1_8/create"
@@ -384,7 +395,7 @@ mod tests {
             ),
             Progress::Stopped(Stop::InvalidResult)
         );
-        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -414,13 +425,13 @@ mod tests {
             ":1/9.8",
             ":1.9",
         ] {
-            assert!(SessionGate::new(":1.9", name).is_none());
+            assert!(SessionGate::new(":1.9", name, "stream").is_none());
         }
-        assert!(SessionGate::new(":1.9", PORTAL).is_some());
+        assert!(SessionGate::new(":1.9", PORTAL, "stream").is_some());
     }
     #[test]
     fn losing_portal_owner_revokes_a_grant_and_does_not_rearm() {
-        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -451,7 +462,7 @@ mod tests {
 
     #[test]
     fn disconnect_while_pending_ignores_late_success() {
-        let mut gate = SessionGate::new(":1.9", PORTAL).unwrap();
+        let mut gate = SessionGate::new(":1.9", PORTAL, "stream").unwrap();
         selected(&mut gate);
         assert!(gate.arm(Stage::Start, START));
         assert_eq!(
@@ -471,7 +482,7 @@ mod stream_target_tests {
     use super::*;
 
     fn started(nodes: &[u32]) -> (SessionGate, Progress) {
-        let mut gate = SessionGate::new(":1.7", ":1.8").unwrap();
+        let mut gate = SessionGate::new(":1.7", ":1.8", "target").unwrap();
         let request = |token| format!("/org/freedesktop/portal/desktop/request/1_7/{token}");
         let session = "/org/freedesktop/portal/desktop/session/1_7/target";
         for (stage, token, payload, expected) in [
@@ -544,7 +555,7 @@ mod header_tests {
         const SELECT: &str = "/org/freedesktop/portal/desktop/request/1_9/select";
         const START: &str = "/org/freedesktop/portal/desktop/request/1_9/start";
         const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_9/grant";
-        let mut gate = SessionGate::new(":1.9", SEND).unwrap();
+        let mut gate = SessionGate::new(":1.9", SEND, "grant").unwrap();
         let create = SignalHeader {
             sender: SEND,
             path: CREATE,
@@ -649,5 +660,44 @@ mod header_tests {
             Progress::Stopped(Stop::PortalConnectionLost)
         );
         assert!(gate.remote_grant().is_none());
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    const PORTAL: &str = ":1.42";
+    const CREATE: &str = "/org/freedesktop/portal/desktop/request/1_9/create";
+    const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_9/expected";
+
+    #[test]
+    fn only_the_requested_session_handle_is_accepted() {
+        assert!(SessionGate::new(":1.9", PORTAL, "bad/token").is_none());
+        let mut gate = SessionGate::new(":1.9", PORTAL, "expected").unwrap();
+        assert!(gate.arm(Stage::CreateSession, CREATE));
+        assert_eq!(
+            gate.response(
+                PORTAL,
+                CREATE,
+                0,
+                ResultPayload::Session("/org/freedesktop/portal/desktop/session/1_9/other")
+            ),
+            Progress::Stopped(Stop::InvalidResult)
+        );
+        assert!(!gate.may_open_remote());
+    }
+    #[test]
+    fn request_handles_are_not_reused_within_a_session() {
+        let mut gate = SessionGate::new(":1.9", PORTAL, "expected").unwrap();
+        assert!(gate.arm(Stage::CreateSession, CREATE));
+        assert_eq!(
+            gate.response(PORTAL, CREATE, 0, ResultPayload::Session(SESSION)),
+            Progress::SessionCreated
+        );
+        assert!(!gate.arm(Stage::SelectSources, CREATE));
+        assert!(gate.arm(
+            Stage::SelectSources,
+            "/org/freedesktop/portal/desktop/request/1_9/select"
+        ));
     }
 }

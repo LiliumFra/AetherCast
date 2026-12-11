@@ -100,3 +100,17 @@ A successful [ScreenCast Start](https://flatpak.github.io/xdg-desktop-portal/doc
 ### Linux: route portal signals by exact headers
 
 The dependency-free signal dispatcher checks interface and member before routing Request.Response and Session.Closed, and also checks the daemon object path before passing NameOwnerChanged to the sender/name check. The capture adapter must supply bus-authenticated headers and already-deserialized bodies from the same connection, not strings supplied by a capture source. The portable fixture verifies unrelated events do not consume a pending request or revoke a grant; it does not connect to a live session bus or obtain a PipeWire FD. Sources: [D-Bus message header fields](https://dbus.freedesktop.org/doc/dbus-specification.html#message-protocol-header-fields), [portal Request](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html), and [portal Session](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Session.html).
+
+### Linux: correlate the requested ScreenCast session token
+
+The portable gate's constructor now receives the fresh token to send as
+`session_handle_token` in CreateSession. It accepts only the exact handle
+derived from that token and the caller's bus name; a different handle under
+the caller's namespace is not considered this request's session. One Request
+path cannot be reused at another stage within the same gate. The future
+adapter still owns token generation (including uniqueness across gates),
+pre-call subscriptions, real D-Bus I/O, and PipeWire lifetime handling.
+[Portal session conventions](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Session.html)
+and [ScreenCast CreateSession](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#createsession)
+describe the expected path and token. No legacy handle remapping, live desktop
+capture, native Windows/macOS tests, or external code imports in this change.
