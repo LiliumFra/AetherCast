@@ -22,7 +22,7 @@ cargo test --locked -p midulive # macOS regression tests, including headless UI 
 
 ```
 
-`bundle.sh` signs with the first code-signing identity in your keychain (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
+`bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
 
 ## Platform credentials
 
@@ -36,6 +36,8 @@ MIDULIVE_YOUTUBE_CLIENT_SECRET=...
 
 Environment variables with the same names work too, at build time or at run time. If you create `.env.local` after a build, `touch build.rs`.
 
+A build without them asks for them in Settings → Stream: paste the Twitch Client ID or the YouTube OAuth client in the destination's details.
+
 - **Twitch**: register an app at [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) with client type **Public** (`http://localhost` works as redirect URL). Sign-in uses the OAuth device code flow.
 - **YouTube**: create an OAuth client of type **Desktop app** in [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and add your account as a test user. A desktop OAuth client is a public client: its embedded client secret cannot be treated as confidential. Use separate AetherCast credentials and PKCE; never commit access or refresh tokens. It can also be set in **Settings → Stream**. The live chat is polled (5 quota units per request, 10,000 a day by default): every 4 s while busy, up to 12 s when quiet.
 
@@ -44,27 +46,63 @@ Environment variables with the same names work too, at build time or at run time
 **Do not publish using these commands from AetherCast.** The inherited release workflow is restricted to the original upstream repository until AetherCast has its own packaging, branding and verification gates. These commands are retained as reference.
 
 ```sh
-./scripts/release.sh 0.2.0       # set the version, commit "chore(release): v0.2.0" and push
+./scripts/release.sh 0.2.0       # build, sign, notarize and publish v0.2.0
 ./scripts/release.sh --dry-run   # only build and zip the current version in dist/
 ```
 
-The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds the app on a macOS runner, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
+Releases are built and signed on the maintainer's Mac. No signing certificate or notarization key is stored on GitHub, and no CI builds releases.
 
-Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
+`release.sh` commits `chore(release): v0.2.0` and runs `scripts/package.sh`, which signs the app with the hardened runtime, notarizes it and staples the ticket. It then pushes the commit with the tag `v0.2.0` and creates the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. Last, it points the Homebrew cask in [midudev/homebrew-tap](https://github.com/midudev/homebrew-tap) (`Casks/midulive.rb`) to the new version and its SHA-256. If anything fails before the push, it undoes the release commit.
+
+It needs, on that Mac:
+
+- The **Developer ID Application** certificate, with its private key, in the login keychain.
+- notarytool credentials in the keychain, saved once from an App Store Connect API key of the same team (the `.p8` can be deleted afterwards):
+
+  ```sh
+  xcrun notarytool store-credentials midulive --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-id>
+  ```
+
+  To use another profile name, set `MIDULIVE_NOTARY_PROFILE`.
+- `MIDULIVE_TWITCH_CLIENT_ID` in `.env.local` (see above), and `gh` signed in with push access to `midudev/homebrew-tap`.
+
+Without the certificate or the profile, `--dry-run` still builds an ad-hoc signed app, but `release.sh` refuses to publish it.
+
+### Windows
+
+```powershell
+.\scripts\package.ps1
+```
+
+builds the current version and writes `dist\Midulive-X.Y.Z-windows-x64.zip` with its `.sha256`. Upload both to the GitHub release. `scripts/install.ps1` installs from the latest release that has them; set `MIDULIVE_REPO` (`owner/name`) to install from a fork. Set `MIDULIVE_TWITCH_CLIENT_ID` before packaging, or users have to paste their own Client ID in Settings.
+
+To sign `midulive.exe`, set `MIDULIVE_SIGN_THUMBPRINT` to the SHA-1 thumbprint of a code signing certificate in your user certificate store; the script signs it with `signtool` and a timestamp, and checks the signature. Then put the certificate's subject in `$publisher` at the top of `scripts/install.ps1` and in `WINDOWS_PUBLISHER` in `src/update.rs`, so the installer and the in-app updater refuse an executable or library that certificate didn't sign. Without a thumbprint the package goes unsigned, the installer relies on the checksum alone, and the app doesn't update itself.
+
+### How the app updates
+
+The installed app asks GitHub for the latest release when it opens and every 6 hours (**Settings → General → Check for updates**, or **Midulive → Check for Updates…**). If it's newer, an **Update** button shows up in the title bar. Clicking it (never while streaming or recording) downloads the zip, checks its SHA-256 and requires the app inside to be signed by the same Developer ID team and notarized by Apple, so neither GitHub nor the network can slip in another app. The app then quits and relaunches itself with `--finish-update`, which waits for it to close, swaps the new bundle into place in one atomic step (`renamex_np`) and opens it. The swap happens only after the app quits because macOS revokes the permissions of a running app whose bundle changes on disk. If the app can't be replaced from where it is (translocated or not writable), the button opens the release page instead.
+
+On Windows the app updates itself only when `WINDOWS_PUBLISHER` is set and it was installed by `scripts/install.ps1` (its folder holds `uninstall.ps1`); otherwise it never checks, and you update by running the installer again. The zip has to pass the same SHA-256 check, and then every `.exe` and `.dll` in it needs a valid Authenticode signature (`Get-AuthenticodeSignature`) whose subject is exactly `WINDOWS_PUBLISHER`, with `midulive.exe` reporting the new version. The finisher runs from a copy of the new `midulive.exe` in the staging folder, outside the app folder. Windows has no atomic swap of two folders, so it renames them in three steps, undoes the finished steps if one fails, and retries for 10 seconds while a file in the folder is still open. It then copies `uninstall.ps1` over, updates the version shown in **Settings → Apps** and opens the new app.
+
+The profile remembers the last version that opened it (`last_version`). When a newer one opens it, the app reads the notes of every release in between from GitHub and shows them as a timeline, so skipping versions loses nothing. Profiles saved before that field existed count as coming from 0.4.0. Without network, it tries again the next time.
+
+The download and verification have a network test (`cargo test -- --ignored downloads_and_verifies_the_latest_release`), and `MIDULIVE_UPDATE_FROM` (see Diagnostics) rehearses the whole update against the latest release.
 
 ## Website (upstream reference only)
 
 **Do not deploy the inherited Cloudflare configuration.** It describes the upstream site, not an AetherCast service. Configure an independent project and credentials before any deployment.
 
-[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/wrangler.jsonc`](../web/wrangler.jsonc)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
+[`web/`](../web) is the site at [midu.live](https://midu.live): plain HTML, CSS and JS, served by a static-assets Cloudflare Worker ([`web/cloudflare.config.ts`](../web/cloudflare.config.ts)). Cloudflare's Git integration (Workers Builds) publishes it on every push to `main` that touches `web/`. Preview it with any static server and publish it by hand with:
 
 ```sh
-cd web && npx wrangler deploy   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
+cd web && npx cf deploy .   # set CLOUDFLARE_ACCOUNT_ID if your login has several accounts
 ```
 
 ## Diagnostics
 
 The app logs to `~/Library/Logs/Midulive/midulive.log` (`MIDULIVE_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `MIDULIVE_CONFIG_DIR` uses an alternative settings folder.
+
+`MIDULIVE_UPDATE_FROM=0.1.0` makes the app look for updates as if it were that version, to rehearse an update against the latest release.
 
 `MIDULIVE_FAULTS` simulates failures to rehearse recovery (seconds after each capture starts; each happens once): `screen-stop`, `camera-stall`, `mic-stall`.
 

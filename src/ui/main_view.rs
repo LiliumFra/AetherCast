@@ -12,6 +12,7 @@ use super::chat::Chat;
 use super::live_panel::LivePanel;
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
+use super::update::Updater;
 use super::youtube::YouTube;
 use super::{CopyItem, PasteItem, Redo, Undo};
 use super::{
@@ -169,6 +170,8 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Versiones nuevas de la app: el botón «Actualizar» de la barra superior.
+    pub updater: Entity<Updater>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -266,7 +269,8 @@ impl MainView {
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
-        let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
+        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let updater = cx.new(|_| Updater::new(config.check_updates, weak));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
@@ -295,6 +299,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            updater,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -325,7 +330,7 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                crate::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
@@ -488,8 +493,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
@@ -937,6 +942,13 @@ impl MainView {
     pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
         self.config.hide_notifications = on;
         self.engine.set_hide_notifications(on);
+        self.settings_changed(cx);
+    }
+
+    /// Ajustes → General: buscar versiones nuevas de la app.
+    pub fn set_check_updates(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.check_updates = on;
+        self.updater.update(cx, |u, cx| u.set_auto(on, cx));
         self.settings_changed(cx);
     }
 
@@ -1431,10 +1443,7 @@ impl MainView {
         if pages.is_empty() {
             return;
         }
-        let mut open = std::process::Command::new("/usr/bin/open");
-        // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
-        open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
-        let opened = cx.background_spawn(async move { open.output() });
+        let opened = cx.background_spawn(async move { open_pages(pages) });
         cx.spawn_in(window, async move |this, cx| {
             let error = match opened.await {
                 Ok(out) if out.status.success() => return,
@@ -1572,6 +1581,10 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        let updater = main.read(cx).updater.clone();
+        updater.update(cx, |u, cx| u.start(handle, cx));
+        // Desde el menú, también con el foco en un diálogo.
+        App::on_action(cx, move |_: &super::CheckForUpdates, cx| updater.update(cx, |u, cx| u.check(true, cx)));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let _subs = vec![
@@ -1820,7 +1833,11 @@ impl Render for Shell {
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
-                let only_cmd = m.platform && !(m.shift || m.alt || m.control);
+                let only_cmd = if cfg!(target_os = "macos") {
+                    m.platform && !(m.shift || m.alt || m.control)
+                } else {
+                    m.control && !(m.shift || m.alt || m.platform)
+                };
                 this.dock.update(cx, |dock, cx| dock.set_scene_hints(only_cmd, cx));
             }))
             .on_action(on(main, |m, _: &OpenSettings, window, cx| settings::open(m, window, cx)))
@@ -1970,13 +1987,17 @@ fn clamp_dock_height(saved: f32, window_height: f32) -> f32 {
 
 struct TopBar {
     main: Entity<MainView>,
-    _subs: [Subscription; 2],
+    _subs: [Subscription; 3],
 }
 
 impl TopBar {
     fn new(main: Entity<MainView>, cx: &mut Context<Self>) -> Self {
-        let live = main.read(cx).live_signal.clone();
-        let _subs = [cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(&live, |_, _, cx| cx.notify())];
+        let (live, updater) = main.read_with(cx, |m, _| (m.live_signal.clone(), m.updater.clone()));
+        let _subs = [
+            cx.observe(&main, |_, _, cx| cx.notify()),
+            cx.observe(&live, |_, _, cx| cx.notify()),
+            cx.observe(&updater, |_, _, cx| cx.notify()),
+        ];
         Self { main, _subs }
     }
 }
@@ -2024,6 +2045,7 @@ impl Render for TopBar {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .children(super::update::button(&m.updater, m.is_live(), cx))
                     .when(stats.streaming, |el| {
                         el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
                     })
@@ -2111,7 +2133,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("undo-2"))
-                                    .tooltip(tr("Deshacer (⌘Z)", "Undo (⌘Z)"))
+                                    .tooltip(format!("{} ({})", tr("Deshacer", "Undo"), super::shortcut_label(false, "Z")))
                                     .disabled(!m.can_undo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.undo(cx))),
                             )
@@ -2120,7 +2142,7 @@ impl Render for TopBar {
                                     .ghost()
                                     .small()
                                     .icon(lucide("redo-2"))
-                                    .tooltip(tr("Rehacer (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                                    .tooltip(format!("{} ({})", tr("Rehacer", "Redo"), super::shortcut_label(true, "Z")))
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
@@ -2130,7 +2152,7 @@ impl Render for TopBar {
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
-                            .tooltip(tr("Ajustes (⌘,)", "Settings (⌘,)"))
+                            .tooltip(format!("{} ({})", tr("Ajustes", "Settings"), super::shortcut_label(false, ",")))
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
                     )),
             )
@@ -2141,10 +2163,49 @@ impl Render for TopBar {
 // Preview
 // =====================================================================
 
+#[cfg(windows)]
+type PreviewImages = Vec<(Canvas, crate::engine::sys::PixelBuffer, std::sync::Arc<gpui_kit::RenderImage>)>;
+
+/// Paints a preview frame as a GPUI image. A new frame replaces the canvas's
+/// previous image, which is released from the sprite atlas.
+#[cfg(windows)]
+fn paint_preview_image(
+    images: &mut PreviewImages,
+    canvas: Canvas,
+    rect: Bounds<Pixels>,
+    frame: &crate::engine::sys::PixelBuffer,
+    window: &mut Window,
+) {
+    let cached = images.iter().position(|(c, ..)| *c == canvas);
+    let image = match cached {
+        Some(i) if images[i].1 == *frame => images[i].2.clone(),
+        _ => {
+            let Some(bgra) = compositor::to_bgra(frame) else { return };
+            let Some(buffer) = image::RgbaImage::from_raw(frame.width() as u32, frame.height() as u32, bgra) else {
+                return;
+            };
+            let image = std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(buffer)]));
+            let entry = (canvas, frame.clone(), image.clone());
+            match cached {
+                Some(i) => {
+                    let (_, _, old) = std::mem::replace(&mut images[i], entry);
+                    window.drop_image(old).ok();
+                }
+                None => images.push(entry),
+            }
+            image
+        }
+    };
+    window.paint_image(rect, rect, Default::default(), image, 0, false).ok();
+}
+
 struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Last preview frame of each canvas and its uploaded image.
+    #[cfg(windows)]
+    images: Rc<std::cell::RefCell<PreviewImages>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2272,6 +2333,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(windows)]
+            images: Rc::default(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2425,6 +2488,8 @@ impl Render for PreviewView {
 
         let engine = self.engine.clone();
         let bounds_cell = self.bounds.clone();
+        #[cfg(windows)]
+        let images = self.images.clone();
         let accent = palette::accent();
         div()
             .id("stage")
@@ -2484,7 +2549,10 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(windows)]
+                                        paint_preview_image(&mut images.borrow_mut(), *canvas, *rect, frame, window);
                                     }
                                 }
                                 if rects.len() > 1 {
@@ -3199,7 +3267,7 @@ impl Dock {
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(scene.name.clone()))
                 .when(self.scene_hints && ix < 9, |el| {
-                    el.child(div().text_xs().text_color(theme.muted_foreground).child(format!("⌘{}", ix + 1)))
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(super::shortcut_label(false, &(ix + 1).to_string())))
                 })
                 .context_menu({
                     let weak = main.downgrade();
@@ -3581,10 +3649,17 @@ impl Dock {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(tr(
-                        "Todo lo que suena en el Mac (excepto Midulive)",
-                        "Everything playing on the Mac (except Midulive)",
-                    ))
+                    .child(if cfg!(windows) {
+                        tr(
+                            "Todo lo que suena en el equipo (excepto Midulive)",
+                            "Everything playing on this PC (except Midulive)",
+                        )
+                    } else {
+                        tr(
+                            "Todo lo que suena en el Mac (excepto Midulive)",
+                            "Everything playing on the Mac (except Midulive)",
+                        )
+                    })
                     .into_any_element(),
                 audio.system_enabled,
                 audio.system_muted,
@@ -4247,4 +4322,27 @@ impl Devices {
             Self { shareable: devices::list_shareable(), cameras: Vec::new() }
         }
     }
+}
+
+/// Abre las páginas del directo en una ventana nueva de Helium.
+#[cfg(target_os = "macos")]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut open = std::process::Command::new("/usr/bin/open");
+    // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
+    open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
+    open.output()
+}
+
+/// Abre las páginas del directo en el navegador predeterminado, una por una.
+#[cfg(windows)]
+fn open_pages(pages: Vec<String>) -> std::io::Result<std::process::Output> {
+    let mut last = None;
+    for page in pages {
+        let out = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &page]).output()?;
+        if !out.status.success() {
+            return Ok(out);
+        }
+        last = Some(out);
+    }
+    last.ok_or_else(|| std::io::Error::other("no pages"))
 }

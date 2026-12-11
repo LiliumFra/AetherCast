@@ -32,17 +32,19 @@ pub enum Platform {
     Instagram,
     TikTok,
     X,
+    Facebook,
     Custom,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 7] = [
+    pub const ALL: [Platform; 8] = [
         Platform::YouTube,
         Platform::Twitch,
         Platform::Kick,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
+        Platform::Facebook,
         Platform::Custom,
     ];
 
@@ -54,6 +56,7 @@ impl Platform {
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
+            Platform::Facebook => "Facebook",
             Platform::Custom => tr("RTMP personalizado", "Custom RTMP"),
         }
     }
@@ -67,6 +70,8 @@ impl Platform {
             Platform::Instagram => "rtmps://live-upload.instagram.com:443/rtmp",
             Platform::TikTok => "",
             Platform::X => "rtmps://va.pscp.tv:443/x",
+            // Sólo acepta RTMPS: por RTMP sin cifrar rechaza la conexión.
+            Platform::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
             Platform::Custom => "",
         }
     }
@@ -94,6 +99,10 @@ impl Platform {
                 "Media Studio → Producer → Sources → RTMP (requiere Premium)",
                 "Media Studio → Producer → Sources → RTMP (requires Premium)",
             ),
+            Platform::Facebook => tr(
+                "Live Producer → Software de streaming → Clave de transmisión",
+                "Live Producer → Streaming software → Stream key",
+            ),
             Platform::Custom => tr("Cualquier servidor RTMP o RTMPS", "Any RTMP or RTMPS server"),
         }
     }
@@ -110,6 +119,7 @@ impl Platform {
             Platform::Instagram => Some("https://www.instagram.com/"),
             Platform::TikTok => Some("https://livecenter.tiktok.com/producer"),
             Platform::X => Some("https://x.com/i/live-studio"),
+            Platform::Facebook => Some("https://www.facebook.com/live/producer"),
             Platform::Custom => None,
         }
     }
@@ -123,6 +133,8 @@ impl Platform {
             Platform::Instagram => 6_000,
             Platform::TikTok => 6_000,
             Platform::X => 12_000,
+            // Lo que recomienda Facebook para 1080p a 60 fps.
+            Platform::Facebook => 9_000,
             Platform::Custom => u32::MAX,
         }
     }
@@ -254,6 +266,16 @@ impl EncoderKind {
     pub const ALL: [EncoderKind; 3] =
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
+    #[cfg(windows)]
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderKind::H264Hardware => "Media Foundation H.264 (hardware)",
+            EncoderKind::H264Software => "Media Foundation H.264 (software)",
+            EncoderKind::HevcHardware => "Media Foundation HEVC (hardware, Enhanced RTMP)",
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn label(self) -> &'static str {
         match self {
             EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
@@ -890,13 +912,17 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        let drive = matches!(url.as_bytes(), [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic());
+        if url.starts_with('/') || url.starts_with('~') || drive {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
                 url.to_string()
             };
-            return Some(format!("file://{path}"));
+            // Windows paths (`C:\Users\...`) become `/C:/Users/...`, the form a file URL expects.
+            let path = path.replace('\\', "/");
+            let slash = if path.starts_with('/') { "" } else { "/" };
+            return Some(format!("file://{slash}{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
             return Some(url.to_string());
@@ -1643,12 +1669,27 @@ pub struct Config {
     pub youtube: Option<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
+    /// Client ID de Twitch pegado en Ajustes, para las copias compiladas sin uno.
+    pub twitch_client: String,
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
     /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
     /// del sistema (Ajustes → General). Activado por defecto.
     pub hide_notifications: bool,
+    /// Buscar versiones nuevas al abrir la app y cada pocas horas (Ajustes →
+    /// General). Desactivado hasta configurar la firma de las versiones.
+    pub check_updates: bool,
+    /// Última versión de Midulive que abrió este perfil. Al abrirlo una más
+    /// nueva, enseña las novedades de las que hay en medio.
+    #[serde(default = "version_before_whats_new")]
+    pub last_version: String,
+}
+
+/// Un perfil guardado sin `last_version` viene de una versión que todavía no
+/// lo anotaba: la 0.4.0 o una anterior.
+fn version_before_whats_new() -> String {
+    "0.4.0".into()
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1753,8 +1794,12 @@ impl Default for Config {
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
+            twitch_client: String::new(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
+            check_updates: false,
+            // Un perfil nuevo no tiene novedades que contar.
+            last_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 }
@@ -1875,6 +1920,17 @@ impl Config {
         new_id();
         NEXT_ID.fetch_max(initial_max.saturating_add(1), Ordering::Relaxed);
 
+        // Cada plataforma tiene su destino principal, que no se puede borrar. Un
+        // perfil guardado antes de que existiera una plataforma la recibe
+        // desactivada, detrás de las demás y antes de los personalizados.
+        for platform in Platform::ALL {
+            if platform == Platform::Custom || self.destinations.iter().any(|d| d.platform == platform) {
+                continue;
+            }
+            let at = self.destinations.iter().rposition(|d| d.platform != Platform::Custom).map_or(0, |ix| ix + 1);
+            self.destinations.insert(at, Destination::new(platform));
+        }
+
         let mut seen_ids = std::collections::HashSet::new();
         for dest in &mut self.destinations {
             if dest.id == 0 || !seen_ids.insert(dest.id) {
@@ -1956,6 +2012,7 @@ impl Config {
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
@@ -1972,12 +2029,12 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
@@ -2394,6 +2451,23 @@ mod canvas_tests {
     }
 
     #[test]
+    fn saved_profiles_get_new_platforms_before_custom_destinations() {
+        let mut config = Config::default();
+        config.destinations.retain(|d| d.platform != Platform::Facebook);
+        let custom = Destination::new(Platform::Custom);
+        config.destinations.push(custom.clone());
+        config.normalize();
+        let facebook = config.destinations.iter().position(|d| d.platform == Platform::Facebook).unwrap();
+        assert!(!config.destinations[facebook].enabled);
+        assert_eq!(config.destinations[facebook].server, "rtmps://live-api-s.facebook.com:443/rtmp");
+        assert_eq!(config.destinations[facebook + 1].id, custom.id, "antes de los personalizados");
+        let before = config.destinations.len();
+        config.normalize();
+        assert_eq!(config.destinations.len(), before, "no se duplica");
+        assert_eq!(Config::default().destinations.len(), Platform::ALL.len() - 1, "sin personalizado de serie");
+    }
+
+    #[test]
     fn old_configs_load_without_new_fields() {
         let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
         let json = serde_json::to_value(&source).unwrap();
@@ -2407,6 +2481,9 @@ mod canvas_tests {
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
         assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
+        assert!(!config.check_updates, "no se buscan actualizaciones por defecto");
+        assert_eq!(config.last_version, "0.4.0", "un perfil de antes viene de la 0.4.0 o de una anterior");
+        assert_eq!(Config::default().last_version, env!("CARGO_PKG_VERSION"), "uno nuevo, de esta");
     }
 
     #[test]
@@ -2417,6 +2494,8 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert!(!url("~/overlay.html").unwrap().contains('\\'), "las rutas de Windows llevan /");
+        assert_eq!(url(r"C:\Users\yo\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
     }
 
     #[test]

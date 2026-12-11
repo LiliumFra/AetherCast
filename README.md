@@ -75,3 +75,13 @@ cargo run --locked -p aethercast-windows-platform --features studio-ui --example
 ```
 
 See [Windows port guide](docs/WINDOWS_PORT.md#phase-13-windows-ui-integration-branch-experimental). No complete Windows studio release is available.
+
+### Experimental Windows integration
+
+The separate `integration/elegant-windows` branch imports the complete Windows
+development history. It retains both the experimental native platform crate and
+AetherCast's existing portable core and Windows tools. It is not a release or a
+claim of native compatibility testing. The inherited installer and updater are
+disabled pending an AetherCast signing identity. Do not distribute the inherited
+branding or bundled model from this branch until their release packaging and
+provenance have been reviewed. GitHub Actions remain manual.

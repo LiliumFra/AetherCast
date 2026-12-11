@@ -1,5 +1,13 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
+/// A shortcut with the platform's main modifier: Command on macOS, Control
+/// elsewhere (GPUI binds `cmd` to the Windows key on Windows).
+macro_rules! primary {
+    ($keys:literal) => {
+        if cfg!(target_os = "macos") { concat!("cmd-", $keys) } else { concat!("ctrl-", $keys) }
+    };
+}
+
 mod about;
 mod clipboard;
 mod dialogs;
@@ -12,6 +20,7 @@ mod settings;
 mod chat;
 mod live_panel;
 mod twitch;
+mod update;
 mod youtube;
 #[cfg(test)]
 mod mouse_tests;
@@ -29,7 +38,7 @@ actions!(
     [
         Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel, ChatZoomIn, ChatZoomOut
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut, CheckForUpdates
     ]
 );
 
@@ -140,6 +149,7 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/instagram.svg", include_bytes!("../../resources/platforms/instagram.svg")),
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
+    ("midulive/platforms/facebook.svg", include_bytes!("../../resources/platforms/facebook.svg")),
 ];
 
 /// Morado de Twitch.
@@ -164,6 +174,7 @@ pub fn platform_logo_sized(platform: Platform, size: f32, muted: Hsla) -> AnyEle
         Platform::Instagram => "midulive/platforms/instagram.svg",
         Platform::TikTok => "midulive/platforms/tiktok.svg",
         Platform::X => "midulive/platforms/x.svg",
+        Platform::Facebook => "midulive/platforms/facebook.svg",
         Platform::Custom => {
             return div()
                 .flex()
@@ -266,25 +277,36 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
+/// How a shortcut with the main modifier reads on this platform: `⇧⌘Z` on
+/// macOS, `Ctrl+Shift+Z` elsewhere.
+pub fn shortcut_label(shift: bool, key: &str) -> String {
+    match (cfg!(target_os = "macos"), shift) {
+        (true, true) => format!("⇧⌘{key}"),
+        (true, false) => format!("⌘{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+    }
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-shift-s", ToggleStream, None),
-        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-        KeyBinding::new("cmd-1", Scene1, None),
-        KeyBinding::new("cmd-2", Scene2, None),
-        KeyBinding::new("cmd-3", Scene3, None),
-        KeyBinding::new("cmd-4", Scene4, None),
-        KeyBinding::new("cmd-5", Scene5, None),
-        KeyBinding::new("cmd-6", Scene6, None),
-        KeyBinding::new("cmd-7", Scene7, None),
-        KeyBinding::new("cmd-8", Scene8, None),
-        KeyBinding::new("cmd-9", Scene9, None),
+        KeyBinding::new(primary!("q"), Quit, None),
+        KeyBinding::new(primary!(","), OpenSettings, None),
+        KeyBinding::new(primary!("shift-s"), ToggleStream, None),
+        KeyBinding::new(primary!("shift-r"), ToggleRecord, None),
+        KeyBinding::new(primary!("1"), Scene1, None),
+        KeyBinding::new(primary!("2"), Scene2, None),
+        KeyBinding::new(primary!("3"), Scene3, None),
+        KeyBinding::new(primary!("4"), Scene4, None),
+        KeyBinding::new(primary!("5"), Scene5, None),
+        KeyBinding::new(primary!("6"), Scene6, None),
+        KeyBinding::new(primary!("7"), Scene7, None),
+        KeyBinding::new(primary!("8"), Scene8, None),
+        KeyBinding::new(primary!("9"), Scene9, None),
         // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
-        KeyBinding::new("cmd-+", ChatZoomIn, None),
-        KeyBinding::new("cmd-=", ChatZoomIn, None),
-        KeyBinding::new("cmd--", ChatZoomOut, None),
+        KeyBinding::new(primary!("+"), ChatZoomIn, None),
+        KeyBinding::new(primary!("="), ChatZoomIn, None),
+        KeyBinding::new(primary!("-"), ChatZoomOut, None),
         KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
         KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
         KeyBinding::new("left", NudgeLeft, Some("Midulive")),
@@ -293,24 +315,31 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NudgeDown, Some("Midulive")),
         // En el contexto de la ventana principal: dentro de un campo de texto
         // ganan los atajos propios del campo (deshacer texto, copiar texto).
-        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+        KeyBinding::new(primary!("z"), Undo, Some("Midulive")),
+        KeyBinding::new(primary!("shift-z"), Redo, Some("Midulive")),
+        KeyBinding::new(primary!("y"), Redo, Some("Midulive")),
+        KeyBinding::new(primary!("c"), CopyItem, Some("Midulive")),
+        KeyBinding::new(primary!("v"), PasteItem, Some("Midulive")),
     ]);
 }
 
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
+    // Sin forma de instalar versiones nuevas, «Buscar actualizaciones» siempre diría que no hay.
+    let check_updates = crate::update::updates_itself()
+        .then(|| MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates));
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
-            MenuItem::separator(),
-            MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
-        ]),
+        Menu::new("Midulive").items(
+            [Some(MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout)), check_updates]
+                .into_iter()
+                .flatten()
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+                ]),
+        ),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),
             MenuItem::action(tr("Rehacer", "Redo"), Redo),
@@ -413,6 +442,17 @@ pub fn parse_hex_color(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[core::prelude::v1::test]
+    fn shortcuts_read_with_the_platform_modifier() {
+        let (redo, scene) = (shortcut_label(true, "Z"), shortcut_label(false, "1"));
+        if cfg!(target_os = "macos") {
+            assert_eq!((redo.as_str(), scene.as_str()), ("⇧⌘Z", "⌘1"));
+        } else {
+            assert_eq!((redo.as_str(), scene.as_str()), ("Ctrl+Shift+Z", "Ctrl+1"));
+        }
+        assert_eq!(primary!("1"), if cfg!(target_os = "macos") { "cmd-1" } else { "ctrl-1" });
+    }
 
     #[core::prelude::v1::test]
     fn formats() {

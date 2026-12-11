@@ -1,4 +1,5 @@
-//! Registro de la app: stderr y `~/Library/Logs/Midulive/midulive.log`.
+//! Registro de la app: stderr y `~/Library/Logs/Midulive/midulive.log`
+//! (en Windows, `%LOCALAPPDATA%\\Midulive\\Logs\\midulive.log`).
 //!
 //! Abierta desde el Finder, la app no tiene terminal: sin el archivo, una
 //! reconexión, un fallo del codificador o un pánico (que en release cierra la
@@ -61,6 +62,9 @@ fn log_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("MIDULIVE_LOG_DIR") {
         return Some(PathBuf::from(dir));
     }
+    #[cfg(windows)]
+    return Some(dirs::data_local_dir()?.join("Midulive/Logs"));
+    #[cfg(not(windows))]
     Some(dirs::home_dir()?.join("Library/Logs/Midulive"))
 }
 
@@ -135,6 +139,19 @@ pub fn init() {
         log::set_max_level(log::LevelFilter::Info);
     }
     install_panic_hook();
+}
+
+/// Escribe lo que quede en la cola. Para antes de `process::exit`, que no
+/// espera al hilo del registro.
+pub fn flush() {
+    if let Some(path) = path()
+        && let Some(pending) = PENDING.get()
+        && let Ok(mut file) = OpenOptions::new().append(true).open(path)
+    {
+        for line in pending.try_iter().take(QUEUE_LINES) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
 }
 
 /// Deja escrito dónde y por qué ocurrió un pánico antes de capturar la traza

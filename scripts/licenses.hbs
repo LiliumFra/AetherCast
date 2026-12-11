@@ -57,9 +57,15 @@ SOFTWARE.
 
 ### Platform logos (`resources/platforms`)
 
-YouTube, Twitch, Kick, Instagram, TikTok and X are trademarks of their respective owners. Midulive uses their logos
+YouTube, Twitch, Kick, Instagram, TikTok, X and Facebook are trademarks of their respective owners. Midulive uses their logos
 only to identify each service, and is not affiliated with or endorsed by any of them. Some of the drawings come from
 [Simple Icons](https://simpleicons.org), which publishes them under CC0 1.0.
+
+### Person segmentation model (`crates/platform-windows/models`)
+
+The Windows build includes MediaPipe's landscape selfie segmentation model
+([google-ai-edge/mediapipe](https://github.com/google-ai-edge/mediapipe)), converted to ONNX.
+Copyright Google LLC, licensed under the Apache License 2.0 (text below, under Rust crates).
 
 ## Rust crates
 

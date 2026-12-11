@@ -164,6 +164,8 @@ fn sample_distance(later: Instant, earlier: Instant) -> usize {
         / 1_000_000_000) as usize
 }
 
+// Windows captures at 48 kHz and pushes interleaved floats: the other inputs are macOS paths.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Default)]
 struct Resampler {
     rate: u32,
@@ -376,6 +378,7 @@ impl AudioInput {
 
     /// Respaldo para dispositivos que no entregan 48 kHz. Interpola los dos
     /// canales en la misma pasada directamente sobre el anillo.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn push_resampled(&self, frames: usize, rate: u32, at: Option<Instant>, sample: impl Fn(usize) -> [f32; 2]) {
         if frames == 0 || rate == 0 {
             return;
@@ -426,12 +429,14 @@ impl AudioInput {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn push_planar(&self, left: &[f32], right: &[f32], at: Instant) {
         self.reset_resampler_if_needed();
         let frames = left.len().min(right.len());
         self.push_with(frames, Some(at), |i| [left[i], right[i]]);
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn push_i16_interleaved(&self, samples: &[i16], channels: usize, at: Option<Instant>) {
         self.reset_resampler_if_needed();
         let s = |v: i16| v as f32 / 32768.0;
@@ -874,8 +879,10 @@ mod tests {
         assert!(produced >= 58, "sólo {produced} paquetes AAC");
         let (_, avg_high) = encode_noise(256);
         // 96 kbps ≈ 256 bytes/paquete; 256 kbps ≈ 683 bytes/paquete.
+        // El AAC de Windows llega hasta 192 kbps: 256 se queda en 192 ≈ 512 bytes/paquete.
+        let high = if cfg!(windows) { 440..600 } else { 520..800 };
         assert!((180..330).contains(&avg_low), "96 kbps → {avg_low} bytes");
-        assert!((520..800).contains(&avg_high), "256 kbps → {avg_high} bytes");
+        assert!(high.contains(&avg_high), "256 kbps → {avg_high} bytes");
     }
 
     #[test]
