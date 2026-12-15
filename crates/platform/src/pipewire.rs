@@ -708,17 +708,32 @@ fn copy_packed_bgra(src: &[u8], stride: i32, width: u32, height: u32, format: u3
     PixelBuffer::from_bgra_plane(width, height, ColorMatrix::Bt709, bgra, bgra_stride)
 }
 
-fn write_rows(dst: &mut [u8], dst_stride: usize, src: &[u8], src_stride: usize, bytes: usize, rows: usize) {
-    if src_stride == 0 {
-        return;
+fn write_rows(
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: i32,
+    bytes: usize,
+    rows: usize,
+) -> Option<()> {
+    if rows == 0 || bytes == 0 {
+        return Some(());
     }
-    let src_stride = src_stride as usize;
+    let src_stride = usize::try_from(src_stride).ok()?;
+    if src_stride < bytes || dst_stride < bytes {
+        return None;
+    }
+    // Validate both complete extents before copying any rows. The final row
+    // need only contain visible pixels; trailing padding is not required.
+    let end = |stride: usize| stride.checked_mul(rows - 1)?.checked_add(bytes);
+    if end(src_stride)? > src.len() || end(dst_stride)? > dst.len() {
+        return None;
+    }
     for y in 0..rows {
         let (src_start, dst_start) = (y * src_stride, y * dst_stride);
-        if src_start + bytes <= src.len() && dst_start + bytes <= dst.len() {
-            dst[dst_start..dst_start + bytes].copy_from_slice(&src[src_start..src_start + bytes]);
-        }
+        dst[dst_start..dst_start + bytes].copy_from_slice(&src[src_start..src_start + bytes]);
     }
+    Some(())
 }
 
 fn copy_nv12_planes(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &BufferPool) -> Option<PixelBuffer> {
@@ -731,11 +746,11 @@ fn copy_nv12_planes(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &B
         let mut lock = out.lock()?;
         {
             let plane = lock.plane_mut(0)?;
-            write_rows(plane.data, plane.stride, &planes[0].0, planes[0].1 as usize, w, h);
+            write_rows(plane.data, plane.stride, &planes[0].0, planes[0].1, w, h)?;
         }
         {
             let plane = lock.plane_mut(1)?;
-            write_rows(plane.data, plane.stride, &planes[1].0, planes[1].1 as usize, w, h / 2);
+            write_rows(plane.data, plane.stride, &planes[1].0, planes[1].1, w, h / 2)?;
         }
     }
     Some(out.into_shared())
@@ -751,7 +766,7 @@ fn convert_i420(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &Buffe
         let mut lock = out.lock()?;
         {
             let plane = lock.plane_mut(0)?;
-            write_rows(plane.data, plane.stride, &planes[0].0, planes[0].1 as usize, w, h);
+            write_rows(plane.data, plane.stride, &planes[0].0, planes[0].1, w, h)?;
         }
         let plane = lock.plane_mut(1)?;
         for cy in 0..h / 2 {
