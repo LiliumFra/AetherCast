@@ -6,6 +6,9 @@
 //! funcional del primer backend PipeWire: correcto para validación y como
 //! fallback, pendiente de sustituir por DMA-BUF/Vulkan en el camino zero-copy.
 
+#[path = "x11_text.rs"]
+mod text;
+
 use crate::cv::{BufferPool, ColorMatrix, PIXEL_FORMAT_NV12_VIDEO_RANGE, PixelBuffer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -154,9 +157,13 @@ fn intern(conn: &RustConnection, name: &[u8]) -> Result<u32, String> {
 
 fn property_text(conn: &RustConnection, window: Window, property: u32, type_: u32) -> Option<String> {
     let reply = conn.get_property(false, window, property, type_, 0, 4096).ok()?.reply().ok()?;
-    let end = reply.value.iter().position(|byte| *byte == 0).unwrap_or(reply.value.len());
-    let text = String::from_utf8_lossy(&reply.value[..end]).trim().to_string();
-    (!text.is_empty()).then_some(text)
+    text::decode_title(
+        &reply.value,
+        reply.format,
+        reply.bytes_after,
+        reply.type_ == type_,
+        type_ == u32::from(AtomEnum::STRING),
+    )
 }
 
 fn wm_class(conn: &RustConnection, window: Window) -> Option<String> {
@@ -269,7 +276,8 @@ fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, curso
     }
     let Some(pool) = pool.as_ref() else { return Ok(None) };
     let mut pixels = image.data;
-    let standard_bgr = conn.setup().image_byte_order == ImageOrder::LSB_FIRST
+    let little = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
+    let standard_bgr = little
         && visual.red_mask == 0xff0000
         && visual.green_mask == 0xff00
         && visual.blue_mask == 0xff;
@@ -277,7 +285,7 @@ fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, curso
         let image_stride = pixels.len() / height as usize;
         overlay_cursor(conn, &mut pixels, width as usize, height as usize, image_stride, root_x, root_y);
     }
-    convert_zpixmap(conn, &pixels, visual, width as usize, height as usize, pool)
+    convert_zpixmap(little, &pixels, visual, width as usize, height as usize, pool)
 }
 
 fn visual(conn: &RustConnection, screen_num: usize, id: u32) -> Option<Visualtype> {
@@ -379,7 +387,11 @@ fn blend_cursor_image(
                 pixels[offset + 2] = sr as u8;
             } else {
                 let inv = 255 - alpha;
-                let blend = |src, dst: u8| ((src * alpha + u32::from(dst) * inv + 127) / 255) as u8;
+                // GetCursorImage (XFixes): the ARGB channels already include alpha.
+                // Source-over applies the remaining opacity only to the background.
+                let blend = |src: u32, dst: u8| {
+                    (src + (u32::from(dst) * inv + 127) / 255).min(255) as u8
+                };
                 pixels[offset] = blend(sb, pixels[offset]);
                 pixels[offset + 1] = blend(sg, pixels[offset + 1]);
                 pixels[offset + 2] = blend(sr, pixels[offset + 2]);
@@ -404,7 +416,7 @@ fn bt601_cr(r: u8, g: u8, b: u8) -> u8 {
 }
 
 fn convert_zpixmap(
-    conn: &RustConnection,
+    little: bool,
     src: &[u8],
     visual: Visualtype,
     width: usize,
@@ -418,7 +430,6 @@ fn convert_zpixmap(
     if stride < width * 4 {
         return Err(format!("GetImage devolvió {} bytes por fila para {width} píxeles", stride));
     }
-    let little = conn.setup().image_byte_order == ImageOrder::LSB_FIRST;
     // X11 true-color habitual: memoria B,G,R,X y máscaras 8+8+8. En ese caso
     // evitamos completamente la extracción genérica por máscaras en cada píxel.
     let direct_bgr = little
@@ -431,30 +442,48 @@ fn convert_zpixmap(
         let (y_plane, uv_plane) = lock
             .two_planes_mut()
             .ok_or_else(|| "frame NV12 sin planos Y/UV".to_string())?;
-        for y in 0..height {
-            let row = &src[y * stride..y * stride + width * 4];
-            let dst_y = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + width];
-            let write_uv = y % 2 == 0;
+        let rgb = |px: &[u8]| {
+            if direct_bgr {
+                (px[2], px[1], px[0])
+            } else {
+                let value = pixel(px, little);
+                (
+                    channel(value, visual.red_mask) as u8,
+                    channel(value, visual.green_mask) as u8,
+                    channel(value, visual.blue_mask) as u8,
+                )
+            }
+        };
+        for y in (0..height).step_by(2) {
+            let row0 = &src[y * stride..y * stride + width * 4];
+            let row1 = &src[(y + 1) * stride..(y + 1) * stride + width * 4];
+            let luma = &mut y_plane.data[y * y_plane.stride..(y + 2) * y_plane.stride];
+            let (dst_y0, dst_y1) = luma.split_at_mut(y_plane.stride);
             let cy = y / 2;
-            for x in 0..width {
-                let px = &row[x * 4..x * 4 + 4];
-                let (r, g, b) = if direct_bgr {
-                    (px[2], px[1], px[0])
-                } else {
-                    let rgba = pixel(px, little);
-                    (
-                        channel(rgba, visual.red_mask) as u8,
-                        channel(rgba, visual.green_mask) as u8,
-                        channel(rgba, visual.blue_mask) as u8,
-                    )
-                };
-                dst_y[x] = bt601_y(r, g, b);
-                if write_uv && x % 2 == 0 {
-                    let cx = x / 2;
-                    let dst_uv = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + width];
-                    dst_uv[cx * 2] = bt601_cb(r, g, b);
-                    dst_uv[cx * 2 + 1] = bt601_cr(r, g, b);
+            let dst_uv = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + width];
+            for x in (0..width).step_by(2) {
+                let samples = [
+                    rgb(&row0[x * 4..x * 4 + 4]),
+                    rgb(&row0[(x + 1) * 4..(x + 2) * 4]),
+                    rgb(&row1[x * 4..x * 4 + 4]),
+                    rgb(&row1[(x + 1) * 4..(x + 2) * 4]),
+                ];
+                let mut sum = [0u16; 3];
+                for (k, (r, g, b)) in samples.into_iter().enumerate() {
+                    let y_value = bt601_y(r, g, b);
+                    if k < 2 {
+                        dst_y0[x + k] = y_value;
+                    } else {
+                        dst_y1[x + k - 2] = y_value;
+                    }
+                    sum[0] += u16::from(r);
+                    sum[1] += u16::from(g);
+                    sum[2] += u16::from(b);
                 }
+                // One 4:2:0 chroma sample represents a block of four luma samples.
+                let [r, g, b] = sum.map(|channel| ((channel + 2) / 4) as u8);
+                dst_uv[x] = bt601_cb(r, g, b);
+                dst_uv[x + 1] = bt601_cr(r, g, b);
             }
         }
     }
@@ -475,7 +504,8 @@ mod tests {
     #[test]
     fn cursor_image_blends_and_clips_bgr_pixels() {
         let mut pixels = vec![0u8; 4 * 4 * 4];
-        let cursor = [0xffff0000, 0x8000ff00];
+        // XFixes returns green already scaled by its 128/255 alpha.
+        let cursor = [0xffff0000, 0x80008000];
         blend_cursor_image(&cursor, 2, 1, 1, 1, &mut pixels, 4, 4, 16);
         let red = 16 + 4;
         assert_eq!(&pixels[red..red + 3], &[0, 0, 255]);
@@ -483,7 +513,60 @@ mod tests {
         assert_eq!(&pixels[green..green + 3], &[0, 128, 0]);
         assert_eq!(&pixels[..3], &[0, 0, 0]);
 
+        let untouched = pixels.clone();
         blend_cursor_image(&cursor, 2, 1, -1, -1, &mut pixels, 4, 4, 16);
+        assert_eq!(pixels, untouched);
+
+        let mut background = [0_u8, 64, 192, 77, 110, 120, 130, 88];
+        blend_cursor_image(
+            &[0x80604020, 0x00000000], 2, 1, 0, 0, &mut background, 2, 1, 8,
+        );
+        assert_eq!(background, [32, 96, 192, 77, 110, 120, 130, 88]);
+    }
+
+    #[test]
+    fn premultiplied_white_edges_preserve_expected_coverage() {
+        for alpha in 0..=255u32 {
+            let cursor = [(alpha << 24) | (alpha << 16) | (alpha << 8) | alpha];
+            for dst in 0..=255u8 {
+                let mut pixels = [dst, dst, dst, 29];
+                blend_cursor_image(&cursor, 1, 1, 0, 0, &mut pixels, 1, 1, 4);
+                let reference = ((255.0 * f64::from(alpha) + f64::from(dst) * f64::from(255 - alpha)) / 255.0).round() as u8;
+                assert_eq!(pixels, [reference, reference, reference, 29], "alpha={alpha}, dst={dst}");
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_chroma_averages_the_block_and_keeps_individual_luma() {
+        let pool =
+            BufferPool::new(2, 2, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601).unwrap();
+        let visual = Visualtype {
+            red_mask: 0x00ff0000,
+            green_mask: 0x0000ff00,
+            blue_mask: 0x000000ff,
+            ..Default::default()
+        };
+        // Red and green above blue and white; four padding bytes per source row.
+        let pixels = [
+            0u8, 0, 255, 0, 0, 255, 0, 0, 199, 199, 199, 199, 255, 0, 0, 0, 255, 255, 255,
+            0, 199, 199, 199, 199,
+        ];
+        let mut big_endian = pixels;
+        for pixel in big_endian.chunks_exact_mut(4) {
+            pixel.reverse();
+        }
+        for (little, bytes) in [(true, pixels), (false, big_endian)] {
+            let frame = convert_zpixmap(little, &bytes, visual, 2, 2, &pool)
+                .unwrap()
+                .unwrap();
+            let lock = frame.lock_read().unwrap();
+            let y = lock.plane(0).unwrap();
+            let uv = lock.plane(1).unwrap();
+            assert_eq!(&y.data[..2], &[82, 144]);
+            assert_eq!(&y.data[y.stride..y.stride + 2], &[41, 235]);
+            assert_eq!(&uv.data[..2], &[128, 128]);
+        }
     }
 
     #[test]
