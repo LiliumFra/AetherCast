@@ -1621,9 +1621,11 @@ fn adapt_bitrate(inner: &Inner, now: Instant) {
     enhanced_session::adapt_enhanced(session, now);
     for pipeline in session.pipelines.iter().flatten() {
         let Some(governor) = &pipeline.governor else { continue };
-        let broadcaster = pipeline.hub.broadcaster.read();
-        let Some(broadcaster) = broadcaster.as_ref() else { continue };
-        let samples = broadcaster.queue_samples();
+        let samples = {
+            let broadcaster = pipeline.hub.broadcaster.read();
+            let Some(broadcaster) = broadcaster.as_ref() else { continue };
+            broadcaster.queue_samples()
+        };
         let current = pipeline.encoder.bitrate_kbps();
         if let Some(kbps) = governor.lock().step(&samples, current, now)
             && pipeline.encoder.set_bitrate(kbps)

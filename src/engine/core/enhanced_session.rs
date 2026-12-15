@@ -477,9 +477,11 @@ fn fallback_plan(dest: &Destination, config: &Config) -> Plan {
 pub(super) fn adapt_enhanced(session: &Session, now: Instant) {
     let Some(e) = &session.enhanced else { return };
     let Some(governor) = &e.governor else { return };
-    let broadcaster = e.hub.broadcaster.read();
-    let Some(broadcaster) = broadcaster.as_ref() else { return };
-    let samples = broadcaster.queue_samples();
+    let samples = {
+        let broadcaster = e.hub.broadcaster.read();
+        let Some(broadcaster) = broadcaster.as_ref() else { return };
+        broadcaster.queue_samples()
+    };
     let current: u32 = e.tracks.iter().map(|t| t.encoder.bitrate_kbps()).sum();
     if let Some(total) = governor.lock().step(&samples, current, now) {
         // VideoToolbox admite como mínimo 100 kbps por pista. Distribuye sólo
