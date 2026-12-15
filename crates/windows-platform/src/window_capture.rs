@@ -109,7 +109,11 @@ impl WindowCapture{
         self.discard_closed_frame()?;
         let Some(frame)=latest else{return Ok(None)};
         let size=frame.0.ContentSize()?;
-        if size.Width<=0||size.Height<=0{return Ok(None)}
+        // An empty delivered frame differs from an empty poll: cannot reuse
+        // pixels from the previous size until valid content returns.
+        if capture_lifecycle::purge_if_empty_content(size.Width, size.Height, &mut self.cached) {
+            return Ok(None);
+        }
         if (size.Width,size.Height)!=self.size{
             drop(frame);
             self.cached=None;
