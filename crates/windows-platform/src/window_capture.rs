@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Explicit single-window Windows Graphics Capture. No desktop fallback.
+#[path = "capture_lifecycle.rs"]
+mod capture_lifecycle;
 use windows::core::{Error,Interface,Result,factory};
 use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER,HWND};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame,Direct3D11CaptureFramePool,GraphicsCaptureItem,GraphicsCaptureSession};
@@ -62,14 +64,25 @@ impl WindowCapture{
         capture.session.StartCapture()?;
         Ok(capture)
     }
-    pub fn latest_gpu_nv12(&mut self)->Result<crate::gpu_video::Nv12Surface>{
-        let source=self.cached.as_ref().ok_or_else(||Error::from_hresult(E_POINTER))?;
-        crate::gpu_video::convert(&self.graphics.device,&self.context,source)
+    fn discard_closed_frame(&mut self) -> Result<()> {
+        if capture_lifecycle::purge_if_closed(&self.closed, &mut self.cached) {
+            Err(Error::from_hresult(E_FAIL))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn latest_gpu_nv12(&mut self) -> Result<crate::gpu_video::Nv12Surface> {
+        self.discard_closed_frame()?;
+        let source = self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
+        let converted = crate::gpu_video::convert(&self.graphics.device, &self.context, source);
+        // A close notification can arrive during GPU conversion.
+        self.discard_closed_frame()?;
+        converted
     }
     /// Nonblocking poll. On resize, recreate the frame pool and discard the
     /// transition frame. No underlying frame-pool texture escapes its guard.
     pub fn next_frame(&mut self)->Result<Option<&BgraTexture>>{
-        if self.closed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::from_hresult(E_FAIL))}
+        self.discard_closed_frame()?;
         // Inspired by the pending-frame fix in jonathanmanchego/midulive
         // (windows-port). In our polling model, consume a bounded burst and
         // keep the newest available frame rather than lagging behind the pool.
@@ -82,14 +95,15 @@ impl WindowCapture{
                 Err(e)=>return Err(e),
             }
         }
+        self.discard_closed_frame()?;
         let Some(frame)=latest else{return Ok(None)};
-        if self.closed.load(std::sync::atomic::Ordering::Acquire){return Err(Error::from_hresult(E_FAIL))}
         let size=frame.0.ContentSize()?;
         if size.Width<=0||size.Height<=0{return Ok(None)}
         if (size.Width,size.Height)!=self.size{
             drop(frame);
+            self.cached=None;
             self.pool.Recreate(&self.device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
-            self.size=(size.Width,size.Height);self.cached=None;
+            self.size=(size.Width,size.Height);
             return Ok(None)
         }
         let access:IDirect3DDxgiInterfaceAccess=frame.0.Surface()?.cast()?;
@@ -110,7 +124,8 @@ impl WindowCapture{
         // fits both resources and subresource zero is in bounds.
         unsafe{self.context.CopySubresourceRegion(&target.texture,0,0,0,0,&source,0,Some(&region));self.graphics.device.GetDeviceRemovedReason()?;}
         drop(frame);
-        Ok(Some(target))
+        self.discard_closed_frame()?;
+        Ok(self.cached.as_ref())
     }
 }
 impl Drop for WindowCapture{
