@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Owned D3D11 resources and monitor capture. Immediate contexts remain private.
 
+#[path = "desktop_rotation.rs"]
+mod desktop_rotation;
+use desktop_rotation::{Orientation, PackedRows};
+
 use crate::{describe, enumerate};
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
@@ -16,6 +20,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 
 /// A real Direct3D device. WARP is selected explicitly and never described as
@@ -226,6 +232,7 @@ pub struct DesktopCapture {
     cached: Option<BgraTexture>,
     staging: Option<ID3D11Texture2D>,
     readback_bgra: Vec<u8>,
+    readback_orientation: Orientation,
     // Keep the session and context confined to their creation thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -240,8 +247,9 @@ pub struct DesktopFrame<'a> {
 
 impl DesktopCapture {
     /// Start capture only for an explicitly selected, still-present display.
-    /// This captures a monitor, not a window; pointer shapes and rotation
-    /// correction are not yet composited.
+    /// This captures a monitor, not a window. The GPU texture retains the
+    /// native DXGI orientation; CPU readback corrects it before NV12 conversion.
+    /// Pointer shapes are not yet composited.
     pub fn open(selected: &DisplayInfo) -> Result<Self> {Self::open_inner(selected,false)}
 
     /// Explicit video-capable device for GPU conversion.
@@ -261,6 +269,13 @@ impl DesktopCapture {
                 || String::from_utf16_lossy(&desc.DeviceName[..len]) != selected.name {
                 return Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND));
             }
+            let readback_orientation = match desc.Rotation {
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => Orientation::Upright,
+                DXGI_MODE_ROTATION_ROTATE90 => Orientation::Right,
+                DXGI_MODE_ROTATION_ROTATE180 => Orientation::Inverted,
+                DXGI_MODE_ROTATION_ROTATE270 => Orientation::Left,
+                _ => return Err(Error::from_hresult(E_INVALIDARG)),
+            };
             let output: IDXGIOutput1 = output.cast()?;
             let graphics = GraphicsDevice::create(
                 Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN, Some(selected.adapter_luid),video
@@ -269,7 +284,7 @@ impl DesktopCapture {
             let duplication = unsafe { output.DuplicateOutput(&graphics.device)? };
             // SAFETY: owned live device; no external context access.
             let context = unsafe { graphics.device.GetImmediateContext()? };
-            return Ok(Self { duplication, context, graphics, cached: None, staging: None, readback_bgra: Vec::new(), _thread: Default::default() });
+            return Ok(Self { duplication, context, graphics, cached: None, staging: None, readback_bgra: Vec::new(), readback_orientation, _thread: Default::default() });
         }
         Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
     }
@@ -339,10 +354,9 @@ impl DesktopCapture {
         };
         let source = self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
         let (width,height) = source.dimensions();
-        if !(16..=7680).contains(&width) || !(16..=4320).contains(&height)
-            || width % 2 != 0 || height % 2 != 0 {
-            return Err(Error::from_hresult(E_INVALIDARG));
-        }
+        let layout = PackedRows::new(width as usize, height as usize, self.readback_orientation)
+            .filter(|_| width >= 16 && height >= 16)
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         let recreate = self.staging.as_ref().is_none_or(|texture| {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the texture is owned and desc is writable.
@@ -389,11 +403,12 @@ impl DesktopCapture {
             let pixels = unsafe {
                 std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(offset),row)
             };
-            self.readback_bgra[y*row..(y+1)*row].copy_from_slice(pixels);
+            layout.write_row(y, pixels, &mut self.readback_bgra);
         }
-        output.resize(w*h*3/2, 0);
-        crate::pixel_conversion::bgra_to_nv12(w,h,row,&self.readback_bgra,output)
+        let (out_w, out_h) = layout.dimensions();
+        output.resize(out_w * out_h * 3 / 2, 0);
+        crate::pixel_conversion::bgra_to_nv12(out_w, out_h, out_w * 4, &self.readback_bgra, output)
             .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-        Ok((width,height))
+        Ok((out_w as u32, out_h as u32))
     }
 }
