@@ -9,6 +9,20 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device,ID3D11Texture2D,ID3D11Mu
 use crate::gpu_video::Nv12Surface;
 use crate::{codec_probe::hardware_activations,recording::{MediaRuntime,VideoSettings,media_type,create_sample,BufferLock}};
 
+// The D3D11 compositor produces studio-range BT.709 NV12. Keep both
+// negotiated media types aligned with those surfaces, without guessing the
+// primaries or transfer of caller-supplied CPU buffers.
+fn tag_composited_color(media: &IMFMediaType, composited: bool) -> Result<()> {
+    if composited {
+        // SAFETY: the media type is owned and these are Media Foundation enum attributes.
+        unsafe {
+            media.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+            media.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        }
+    }
+    Ok(())
+}
+
 struct Activation(IMFActivate);
 impl Drop for Activation{
     fn drop(&mut self){
@@ -78,8 +92,11 @@ impl HardwareEncoder{
             }
             let media=media_type(settings,&MFVideoFormat_H264,true)?;
             media.SetUINT32(&MF_MT_MPEG2_PROFILE,eAVEncH264VProfile_Base.0 as u32)?;
+            let input_media=media_type(settings,&MFVideoFormat_NV12,false)?;
+            tag_composited_color(&media,device.is_some())?;
+            tag_composited_color(&input_media,device.is_some())?;
             t.SetOutputType(0,&media,0)?;
-            t.SetInputType(0,&media_type(settings,&MFVideoFormat_NV12,false)?,0)?;
+            t.SetInputType(0,&input_media,0)?;
             let events:IMFMediaEventGenerator=t.cast()?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0)?;
             t.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0)?;
@@ -229,5 +246,27 @@ impl Drop for HardwareEncoder{
             let _=self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0);
             let _=self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING,0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_composited_video_but_does_not_guess_cpu_primaries() -> Result<()> {
+        let _runtime = MediaRuntime::new()?;
+        // SAFETY: Media Foundation and COM are initialized for this thread.
+        unsafe {
+            let gpu = MFCreateMediaType()?;
+            let cpu = MFCreateMediaType()?;
+            tag_composited_color(&gpu, true)?;
+            tag_composited_color(&cpu, false)?;
+            assert_eq!(gpu.GetUINT32(&MF_MT_VIDEO_PRIMARIES)?, MFVideoPrimaries_BT709.0 as u32);
+            assert_eq!(gpu.GetUINT32(&MF_MT_TRANSFER_FUNCTION)?, MFVideoTransFunc_709.0 as u32);
+            assert_eq!(cpu.GetUINT32(&MF_MT_VIDEO_PRIMARIES).unwrap_err().code(), MF_E_ATTRIBUTENOTFOUND);
+            assert_eq!(cpu.GetUINT32(&MF_MT_TRANSFER_FUNCTION).unwrap_err().code(), MF_E_ATTRIBUTENOTFOUND);
+        }
+        Ok(())
     }
 }
