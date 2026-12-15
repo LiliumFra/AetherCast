@@ -785,30 +785,51 @@ fn convert_i420(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &Buffe
     Some(out.into_shared())
 }
 
-fn convert_yuy2(planes: &[(Vec<u8>, i32)], width: u32, height: u32, pool: &BufferPool) -> Option<PixelBuffer> {
+fn convert_yuy2(
+    planes: &[(Vec<u8>, i32)],
+    width: u32,
+    height: u32,
+    pool: &BufferPool,
+) -> Option<PixelBuffer> {
     let (src, stride) = planes.first()?;
     let (w, h) = (width as usize, height as usize);
-    let stride = (*stride).max((w * 2) as i32) as usize;
+    if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+        return None;
+    }
+    let row_bytes = w.checked_mul(2)?;
+    let stride = usize::try_from(*stride).ok()?;
+    if stride < row_bytes || src.len() < stride.checked_mul(h - 1)?.checked_add(row_bytes)? {
+        return None;
+    }
+
     let mut out = pool.next_mut()?;
     {
         let mut lock = out.lock()?;
-        for y in 0..h {
-            let start = y * stride;
-            if start + w * 2 > src.len() { break; }
-            let row = &src[start..start + w * 2];
+        for y in (0..h).step_by(2) {
+            let first = &src[y * stride..y * stride + row_bytes];
+            let second = &src[(y + 1) * stride..(y + 1) * stride + row_bytes];
             {
                 let y_plane = lock.plane_mut(0)?;
-                let dst = &mut y_plane.data[y * y_plane.stride..y * y_plane.stride + w];
-                for x in 0..w { dst[x] = row[x * 2]; }
-            }
-            if y % 2 == 0 {
-                let uv_plane = lock.plane_mut(1)?;
-                let cy = y / 2;
-                let dst = &mut uv_plane.data[cy * uv_plane.stride..cy * uv_plane.stride + w];
-                for x in 0..w / 2 {
-                    dst[x * 2] = row[x * 4 + 1];
-                    dst[x * 2 + 1] = row[x * 4 + 3];
+                for (line, packed) in [(y, first), (y + 1, second)] {
+                    let dst = y_plane
+                        .data
+                        .get_mut(line * y_plane.stride..line * y_plane.stride + w)?;
+                    for (sample, pair) in dst.iter_mut().zip(packed.chunks_exact(2)) {
+                        *sample = pair[0];
+                    }
                 }
+            }
+            let uv_plane = lock.plane_mut(1)?;
+            let start = (y / 2) * uv_plane.stride;
+            let dst = uv_plane.data.get_mut(start..start + w)?;
+            // YUY2 is 4:2:2; each NV12 chroma pair represents both scanlines.
+            for ((uv, upper), lower) in dst
+                .chunks_exact_mut(2)
+                .zip(first.chunks_exact(4))
+                .zip(second.chunks_exact(4))
+            {
+                uv[0] = (u16::from(upper[1]) + u16::from(lower[1])).div_ceil(2) as u8;
+                uv[1] = (u16::from(upper[3]) + u16::from(lower[3])).div_ceil(2) as u8;
             }
         }
     }
@@ -894,6 +915,26 @@ mod tests {
         assert_eq!(read(16), SPA_PARAM_BUFFERS_dataType);
         assert_eq!(read(32), SPA_CHOICE_Flags);
         assert_eq!(read(48), (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+    }
+
+    #[test]
+    fn yuy2_uses_both_rows_and_drops_short_frames() {
+        let pool = BufferPool::new(2, 2, PIXEL_FORMAT_NV12_VIDEO_RANGE, ColorMatrix::Bt601).unwrap();
+        let src = [16, 31, 32, 241, 99, 48, 66, 64, 126];
+        let frame = convert_yuy2(&[(src.to_vec(), 5)], 2, 2, &pool).unwrap();
+        let lock = frame.lock_read().unwrap();
+        let y = lock.plane(0).unwrap();
+        assert_eq!(y.row(0, 2), [16, 32]);
+        assert_eq!(y.row(1, 2), [48, 64]);
+        assert_eq!(lock.plane(1).unwrap().row(0, 2), [49, 184]);
+
+        for invalid in [
+            (src[..8].to_vec(), 5),
+            (src.to_vec(), 3),
+            (src.to_vec(), -5),
+        ] {
+            assert!(convert_yuy2(&[invalid], 2, 2, &pool).is_none());
+        }
     }
 
     #[test]
