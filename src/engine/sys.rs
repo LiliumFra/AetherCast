@@ -5,6 +5,21 @@ pub use platform::cv::{BufferPool, ColorMatrix, PixelBuffer};
 
 pub use crate::timing::{now_ns, video_ticks};
 
+/// Espera `total` en pasos de 100 ms para atender pronto una cancelación.
+/// `false` si se canceló antes de acabar.
+pub fn sleep_unless(cancelled: &std::sync::atomic::AtomicBool, total: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let until = Instant::now() + total;
+    while Instant::now() < until {
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// ¿La imagen es negra (o casi)? Muestrea una rejilla de 48×27 puntos del plano
 /// de luma (NV12) o de los colores (BGRA): barato, sólo para avisos.
 pub fn is_black(frame: &PixelBuffer) -> bool {

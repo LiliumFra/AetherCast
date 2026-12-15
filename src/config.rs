@@ -32,17 +32,19 @@ pub enum Platform {
     Instagram,
     TikTok,
     X,
+    Facebook,
     Custom,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 7] = [
+    pub const ALL: [Platform; 8] = [
         Platform::YouTube,
         Platform::Twitch,
         Platform::Kick,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
+        Platform::Facebook,
         Platform::Custom,
     ];
 
@@ -54,6 +56,7 @@ impl Platform {
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
+            Platform::Facebook => "Facebook",
             Platform::Custom => tr("RTMP personalizado", "Custom RTMP"),
         }
     }
@@ -67,6 +70,8 @@ impl Platform {
             Platform::Instagram => "rtmps://live-upload.instagram.com:443/rtmp",
             Platform::TikTok => "",
             Platform::X => "rtmps://va.pscp.tv:443/x",
+            // Sólo acepta RTMPS: por RTMP sin cifrar rechaza la conexión.
+            Platform::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
             Platform::Custom => "",
         }
     }
@@ -94,6 +99,10 @@ impl Platform {
                 "Media Studio → Producer → Sources → RTMP (requiere Premium)",
                 "Media Studio → Producer → Sources → RTMP (requires Premium)",
             ),
+            Platform::Facebook => tr(
+                "Live Producer → Software de streaming → Clave de transmisión",
+                "Live Producer → Streaming software → Stream key",
+            ),
             Platform::Custom => tr("Cualquier servidor RTMP o RTMPS", "Any RTMP or RTMPS server"),
         }
     }
@@ -110,6 +119,7 @@ impl Platform {
             Platform::Instagram => Some("https://www.instagram.com/"),
             Platform::TikTok => Some("https://livecenter.tiktok.com/producer"),
             Platform::X => Some("https://x.com/i/live-studio"),
+            Platform::Facebook => Some("https://www.facebook.com/live/producer"),
             Platform::Custom => None,
         }
     }
@@ -123,6 +133,8 @@ impl Platform {
             Platform::Instagram => 6_000,
             Platform::TikTok => 6_000,
             Platform::X => 12_000,
+            // Lo que recomienda Facebook para 1080p a 60 fps.
+            Platform::Facebook => 9_000,
             Platform::Custom => u32::MAX,
         }
     }
@@ -385,7 +397,7 @@ pub struct VideoSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Limita el preview a 30 fps cuando no se emite ni se graba.
+    /// Limita sólo el preview a 30 fps, también en directo.
     pub eco_preview: bool,
 }
 
@@ -870,6 +882,8 @@ pub struct BrowserSource {
     pub height: u32,
     /// Fotogramas por segundo a los que se captura la página.
     pub fps: u32,
+    /// Espacia las instantáneas de páginas estáticas (opcional por la latencia).
+    pub adaptive_fps: bool,
     /// CSS que se inyecta en la página (fondo transparente por defecto).
     pub css: String,
 }
@@ -879,7 +893,7 @@ pub const BROWSER_FPS: [u32; 5] = [10, 15, 24, 30, 60];
 
 impl Default for BrowserSource {
     fn default() -> Self {
-        Self { url: String::new(), width: 1920, height: 1080, fps: 30, css: BROWSER_DEFAULT_CSS.into() }
+        Self { url: String::new(), width: 1920, height: 1080, fps: 30, adaptive_fps: false, css: BROWSER_DEFAULT_CSS.into() }
     }
 }
 
@@ -1137,7 +1151,7 @@ impl ChatFeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     pub platform: Platform,
-    pub content: ChatHighlight,
+    pub content: std::sync::Arc<ChatHighlight>,
 }
 
 /// Mensaje del chat que se está mostrando en el directo. Es estado de la
@@ -1155,7 +1169,7 @@ pub struct ChatHighlight {
     /// Foto del autor (los bytes del archivo).
     pub avatar: Option<std::sync::Arc<[u8]>>,
     /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
-    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)>,
 }
 
 /// De qué avisa una alerta de Twitch.
@@ -1234,7 +1248,7 @@ pub struct TwitchAlert {
     pub text: String,
     pub avatar: Option<std::sync::Arc<[u8]>>,
     /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
-    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)>,
     /// Prueba desde el editor de la fuente: se ve en el preview, pero no se emite.
     pub test: bool,
 }
@@ -1387,6 +1401,24 @@ pub fn contain(rect: Rect, content: (f32, f32)) -> (Rect, f32) {
     let scale = (w / content.0.max(1.0)).min(h / content.1.max(1.0));
     let (cw, ch) = (content.0 * scale, content.1 * scale);
     ((x + (w - cw) / 2.0, y + (h - ch) / 2.0, cw, ch), scale)
+}
+
+/// Color 0xRRGGBB de "#RRGGBB", "RRGGBB" o "#RGB" (el `#` es opcional).
+pub fn parse_hex_color(text: &str) -> Option<u32> {
+    let hex = text.trim().trim_start_matches('#');
+    // `from_str_radix` admite un signo delante: sólo dígitos hexadecimales.
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    match hex.len() {
+        6 => Some(value),
+        3 => {
+            let (r, g, b) = ((value >> 8) & 0xF, (value >> 4) & 0xF, value & 0xF);
+            Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
+        }
+        _ => None,
+    }
 }
 
 impl Crop {
@@ -1646,6 +1678,22 @@ pub struct Config {
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
+    /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
+    /// del sistema (Ajustes → General). Activado por defecto.
+    pub hide_notifications: bool,
+    /// Buscar versiones nuevas al abrir la app y cada pocas horas (Ajustes →
+    /// General). Activado por defecto; sólo se instalan al pedirlo.
+    pub check_updates: bool,
+    /// Última versión de Midulive que abrió este perfil. Al abrirlo una más
+    /// nueva, enseña las novedades de las que hay en medio.
+    #[serde(default = "version_before_whats_new")]
+    pub last_version: String,
+}
+
+/// Un perfil guardado sin `last_version` viene de una versión que todavía no
+/// lo anotaba: la 0.4.0 o una anterior.
+fn version_before_whats_new() -> String {
+    "0.4.0".into()
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1689,7 +1737,23 @@ pub struct YouTubeAccount {
     pub refresh_token: String,
 }
 
+/// Copia en una cuenta los tokens OAuth renovados. `false` si ya eran esos:
+/// no hace falta volver a guardar la configuración.
+fn replace_tokens(access_token: &mut String, refresh_token: &mut String, access: String, refresh: String) -> bool {
+    if *access_token == access && *refresh_token == refresh {
+        return false;
+    }
+    *access_token = access;
+    *refresh_token = refresh;
+    true
+}
+
 impl YouTubeAccount {
+    /// Guarda los tokens renovados; `false` si no cambiaron.
+    pub fn store_tokens(&mut self, access: String, refresh: String) -> bool {
+        replace_tokens(&mut self.access_token, &mut self.refresh_token, access, refresh)
+    }
+
     /// Página de YouTube Studio donde se prepara el directo de este canal.
     pub fn live_page(&self) -> Option<String> {
         let id = self.channel_id.trim();
@@ -1706,6 +1770,13 @@ pub struct TwitchAccount {
     pub display_name: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl TwitchAccount {
+    /// Guarda los tokens renovados; `false` si no cambiaron.
+    pub fn store_tokens(&mut self, access: String, refresh: String) -> bool {
+        replace_tokens(&mut self.access_token, &mut self.refresh_token, access, refresh)
+    }
 }
 
 /// Preferencias de la ventana que se recuerdan entre sesiones.
@@ -1751,6 +1822,10 @@ impl Default for Config {
             youtube: None,
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
+            hide_notifications: true,
+            check_updates: true,
+            // Un perfil nuevo no tiene novedades que contar.
+            last_version: env!("CARGO_PKG_VERSION").into(),
         }
     }
 }
@@ -1829,7 +1904,12 @@ impl Config {
         fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
             if v.is_finite() { v.clamp(min, max) } else { default }
         }
-        fn sanitize_crop(crop: &mut Crop) {
+        fn sanitize_layout(layout: &mut Layout) {
+            layout.x = finite_clamp(layout.x, 0.0, -32768.0, 32768.0);
+            layout.y = finite_clamp(layout.y, 0.0, -32768.0, 32768.0);
+            layout.w = finite_clamp(layout.w, 64.0, 1.0, 32768.0);
+            layout.h = finite_clamp(layout.h, 64.0, 1.0, 32768.0);
+            let crop = &mut layout.crop;
             crop.left = finite_clamp(crop.left, 0.0, 0.0, 32768.0);
             crop.top = finite_clamp(crop.top, 0.0, 0.0, 32768.0);
             crop.right = finite_clamp(crop.right, 0.0, 0.0, 32768.0);
@@ -1871,38 +1951,42 @@ impl Config {
         new_id();
         NEXT_ID.fetch_max(initial_max.saturating_add(1), Ordering::Relaxed);
 
-        let mut seen_ids = std::collections::HashSet::new();
-        for dest in &mut self.destinations {
-            if dest.id == 0 || !seen_ids.insert(dest.id) {
-                dest.id = new_id();
-                seen_ids.insert(dest.id);
+        // Cada plataforma tiene su destino principal, que no se puede borrar. Un
+        // perfil guardado antes de que existiera una plataforma la recibe
+        // desactivada, detrás de las demás y antes de los personalizados.
+        for platform in Platform::ALL {
+            if platform == Platform::Custom || self.destinations.iter().any(|d| d.platform == platform) {
+                continue;
             }
+            let at = self.destinations.iter().rposition(|d| d.platform != Platform::Custom).map_or(0, |ix| ix + 1);
+            self.destinations.insert(at, Destination::new(platform));
         }
-        for scene in &mut self.scenes {
-            if scene.id == 0 || !seen_ids.insert(scene.id) {
-                scene.id = new_id();
-                seen_ids.insert(scene.id);
+
+        // Destinos, escenas y fuentes comparten espacio de ids: uno nulo o repetido se renueva.
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut unique = |id: &mut u64| {
+            if *id == 0 || !seen_ids.insert(*id) {
+                *id = new_id();
+                seen_ids.insert(*id);
             }
+        };
+        for dest in &mut self.destinations {
+            unique(&mut dest.id);
+        }
+        let effects = Effects::default();
+        for scene in &mut self.scenes {
+            unique(&mut scene.id);
             for source in &mut scene.sources {
-                if source.id == 0 || !seen_ids.insert(source.id) {
-                    source.id = new_id();
-                    seen_ids.insert(source.id);
-                }
-                source.x = finite_clamp(source.x, 0.0, -32768.0, 32768.0);
-                source.y = finite_clamp(source.y, 0.0, -32768.0, 32768.0);
-                source.w = finite_clamp(source.w, 64.0, 1.0, 32768.0);
-                source.h = finite_clamp(source.h, 64.0, 1.0, 32768.0);
+                unique(&mut source.id);
+                let mut main = source.layout(Canvas::Main);
+                sanitize_layout(&mut main);
+                source.set_layout(Canvas::Main, main);
                 source.opacity = finite_clamp(source.opacity, 1.0, 0.0, 1.0);
-                sanitize_crop(&mut source.crop);
                 if let Some(v) = &mut source.vertical {
-                    v.x = finite_clamp(v.x, 0.0, -32768.0, 32768.0);
-                    v.y = finite_clamp(v.y, 0.0, -32768.0, 32768.0);
-                    v.w = finite_clamp(v.w, 64.0, 1.0, 32768.0);
-                    v.h = finite_clamp(v.h, 64.0, 1.0, 32768.0);
-                    sanitize_crop(&mut v.crop);
+                    sanitize_layout(v);
                 }
-                source.effects.radius = finite_clamp(source.effects.radius, 32.0, 0.0, 8192.0);
-                source.effects.border_width = finite_clamp(source.effects.border_width, 0.0, 0.0, 512.0);
+                source.effects.radius = finite_clamp(source.effects.radius, effects.radius, 0.0, 8192.0);
+                source.effects.border_width = finite_clamp(source.effects.border_width, effects.border_width, 0.0, 512.0);
                 match &mut source.kind {
                     SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
                     SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),
@@ -1926,11 +2010,12 @@ impl Config {
                         style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
                     }
                     SourceKind::Countdown(c) => {
+                        let default = CountdownStyle::default();
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
-                        c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
-                        c.style.bg_opacity = finite_clamp(c.style.bg_opacity, 0.6, 0.0, 1.0);
-                        c.style.bg_radius = finite_clamp(c.style.bg_radius, 28.0, 0.0, 2000.0);
-                        c.style.bg_padding = finite_clamp(c.style.bg_padding, 36.0, 0.0, 1000.0);
+                        c.style.size = finite_clamp(c.style.size, default.size, 8.0, 2000.0);
+                        c.style.bg_opacity = finite_clamp(c.style.bg_opacity, default.bg_opacity, 0.0, 1.0);
+                        c.style.bg_radius = finite_clamp(c.style.bg_radius, default.bg_radius, 0.0, 2000.0);
+                        c.style.bg_padding = finite_clamp(c.style.bg_padding, default.bg_padding, 0.0, 1000.0);
                     }
                     _ => {}
                 }
@@ -2123,6 +2208,22 @@ mod tests {
     }
 
     #[test]
+    fn store_tokens_only_reports_real_changes() {
+        let mut account = TwitchAccount {
+            user_id: "1".into(),
+            login: "canal".into(),
+            display_name: "Canal".into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+        };
+        assert!(!account.store_tokens("a".into(), "r".into()), "los mismos tokens no obligan a guardar");
+        assert!(account.store_tokens("a2".into(), "r".into()));
+        assert_eq!((account.access_token.as_str(), account.refresh_token.as_str()), ("a2", "r"));
+        assert!(account.store_tokens("a2".into(), "r2".into()), "basta con que cambie uno");
+        assert_eq!(account.refresh_token, "r2");
+    }
+
+    #[test]
     fn stream_bitrate_respects_every_active_destination() {
         let mut config = Config::default();
         config.output.video_bitrate_kbps = 10_000;
@@ -2154,6 +2255,19 @@ mod tests {
         assert_eq!(k.for_stream().key, "x", "sólo existe en Twitch");
     }
     use super::*;
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(parse_hex_color("#FF8800"), Some(0xFF8800));
+        assert_eq!(parse_hex_color("abc"), Some(0xAABBCC));
+        assert_eq!(parse_hex_color("fff"), Some(0xFFFFFF));
+        assert_eq!(parse_hex_color(" #0f0 "), Some(0x00FF00));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("zzzzzz"), None);
+        assert_eq!(parse_hex_color(""), None);
+        assert_eq!(parse_hex_color("+ab"), None, "un signo no es un color");
+        assert_eq!(parse_hex_color("+abcde"), None);
+    }
 
     #[test]
     fn chat_sources_with_the_old_defaults_take_the_new_ones() {
@@ -2342,6 +2456,24 @@ mod canvas_tests {
     }
 
     #[test]
+    fn normalize_repairs_both_layouts_and_ids() {
+        let mut config = Config::default();
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (1920, 1080));
+        (source.x, source.w, source.crop.left) = (f32::NAN, 0.0, -5.0);
+        let crop = Crop { top: f32::NAN, ..Crop::default() };
+        source.vertical = Some(Layout { x: 1e9, h: f32::INFINITY, crop, ..source.layout(Canvas::Main) });
+        source.id = config.scenes[0].id;
+        config.scenes[0].sources.push(source);
+        config.normalize();
+        let source = &config.scenes[0].sources[0];
+        assert_ne!(source.id, config.scenes[0].id, "id repetido");
+        let main = source.layout(Canvas::Main);
+        assert_eq!((main.x, main.w, main.crop.left), (0.0, 1.0, 0.0));
+        let vertical = source.layout(Canvas::Vertical);
+        assert_eq!((vertical.x, vertical.h, vertical.crop.top), (32768.0, 64.0, 0.0));
+    }
+
+    #[test]
     fn vertical_layouts_fit_the_main_canvas() {
         let mut config = Config::default();
         let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
@@ -2390,6 +2522,23 @@ mod canvas_tests {
     }
 
     #[test]
+    fn saved_profiles_get_new_platforms_before_custom_destinations() {
+        let mut config = Config::default();
+        config.destinations.retain(|d| d.platform != Platform::Facebook);
+        let custom = Destination::new(Platform::Custom);
+        config.destinations.push(custom.clone());
+        config.normalize();
+        let facebook = config.destinations.iter().position(|d| d.platform == Platform::Facebook).unwrap();
+        assert!(!config.destinations[facebook].enabled);
+        assert_eq!(config.destinations[facebook].server, "rtmps://live-api-s.facebook.com:443/rtmp");
+        assert_eq!(config.destinations[facebook + 1].id, custom.id, "antes de los personalizados");
+        let before = config.destinations.len();
+        config.normalize();
+        assert_eq!(config.destinations.len(), before, "no se duplica");
+        assert_eq!(Config::default().destinations.len(), Platform::ALL.len() - 1, "sin personalizado de serie");
+    }
+
+    #[test]
     fn old_configs_load_without_new_fields() {
         let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
         let json = serde_json::to_value(&source).unwrap();
@@ -2402,6 +2551,10 @@ mod canvas_tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
+        assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
+        assert!(config.check_updates, "se buscan versiones nuevas por defecto");
+        assert_eq!(config.last_version, "0.4.0", "un perfil de antes viene de la 0.4.0 o de una anterior");
+        assert_eq!(Config::default().last_version, env!("CARGO_PKG_VERSION"), "uno nuevo, de esta");
     }
 
     #[test]
