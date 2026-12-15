@@ -26,7 +26,8 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let seconds:u32=args[3].parse()?;
     let port:u16=args.get(4).map(|s|s.parse()).transpose()?.unwrap_or(1935);
     if !(1..=60).contains(&seconds)||port==0{return Err("invalid duration or port".into())}
-    let mut capture=WindowCapture::open_video(selected,device.luid)?;
+    let fps = 30;
+    let mut capture = WindowCapture::open_video_with_fps_hint(selected, device.luid, fps)?;
     let until=Instant::now()+Duration::from_secs(5);
     loop{
         if capture.next_frame()?.is_some(){break}
@@ -35,12 +36,12 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     }
     let first=capture.latest_gpu_nv12()?;
     let (width,height)=first.dimensions();
-    let settings=VideoSettings{width,height,fps:30,bitrate:6_000_000,allow_hardware:true};
+    let settings=VideoSettings{width,height,fps,bitrate:6_000_000,allow_hardware:true};
     let mut publisher=VideoPublisher::connect_hardware(&format!("rtmp://127.0.0.1:{port}/live"),"aethercast-window-hardware",settings,clsid,Some(&first),None)?;
     let start=Instant::now();
-    let count=u64::from(seconds)*30;
+    let count=u64::from(seconds)*u64::from(fps);
     for i in 0..count{
-        let tick=start+Duration::from_nanos(i*1_000_000_000/30);
+        let tick=start+Duration::from_nanos(i*1_000_000_000/u64::from(fps));
         if let Some(wait)=tick.checked_duration_since(Instant::now()){std::thread::sleep(wait)}
         let _=capture.next_frame()?;
         // Allocate an independent NV12 output even on repeated frames:
