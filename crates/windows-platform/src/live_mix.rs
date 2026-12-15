@@ -13,10 +13,21 @@ const MAX_BLOCK:usize=4800;
 const MAX_TRACKS:usize=8;
 fn ingestion_horizon(written:u64)->u64{written.saturating_add(MAX_AHEAD)}
 
+// Explicit gap entries and received zero samples sound identical; only the
+// former count as missing source frames when emitted.
+type QueuedFrame = Option<[i16; 2]>;
+
+fn next_source_frame(queue: &mut VecDeque<QueuedFrame>, missing: &mut u64) -> [i16; 2] {
+    queue.pop_front().flatten().unwrap_or_else(|| {
+        *missing = missing.saturating_add(1);
+        [0; 2]
+    })
+}
+
 struct Source{
     capture:AudioCapture,converter:Pcm16Converter,channels:u16,gain:u16,
     // Aligned to Mixer::written. Gaps are explicitly zero-filled.
-    queue:VecDeque<[i16;2]>,
+    queue:VecDeque<QueuedFrame>,
     decoded:Vec<u8>,block:Vec<i16>,
 }
 #[derive(Default,Debug,Clone,Copy)]
@@ -85,11 +96,11 @@ impl LiveMixer{
                 let offset=span.skip as usize*align;
                 let size=span.frames as usize*align;
                 let pcm=source.decoded.get(offset..offset+size).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
-                source.queue.resize((span.begin-self.written) as usize,[0;2]);
+                source.queue.resize((span.begin-self.written) as usize,None);
                 for bytes in pcm.chunks_exact(align){
                     let l=i16::from_le_bytes([bytes[0],bytes[1]]);
                     let r=if source.channels==2{i16::from_le_bytes([bytes[2],bytes[3]])}else{l};
-                    source.queue.push_back([l,r]);
+                    source.queue.push_back(Some([l,r]));
                 }
             }
         }
@@ -99,9 +110,7 @@ impl LiveMixer{
         for source in &mut self.sources{
             source.block.clear();source.block.reserve(count*2);
             for _ in 0..count{
-                let frame=source.queue.pop_front().unwrap_or_else(||{
-                    self.stats.missing_source_frames=self.stats.missing_source_frames.saturating_add(1);[0;2]
-                });
+                let frame=next_source_frame(&mut source.queue,&mut self.stats.missing_source_frames);
                 source.block.extend_from_slice(&frame);
             }
         }
@@ -117,6 +126,22 @@ impl LiveMixer{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn gap_and_device_silence_are_different() {
+        let mut queue: VecDeque<QueuedFrame> = VecDeque::new();
+        queue.resize(2, None);
+        queue.push_back(Some([0,0]));
+        queue.push_back(Some([123,-321]));
+        let mut count = 0;
+        let frames = [next_source_frame(&mut queue,&mut count), next_source_frame(&mut queue,&mut count),
+          next_source_frame(&mut queue,&mut count),next_source_frame(&mut queue,&mut count),next_source_frame(&mut queue,&mut count)];
+        assert_eq!(frames,[[0,0],[0,0],[0,0],[123,-321],[0,0]]);
+        assert_eq!(count,3);
+        count = u64::MAX;
+        assert_eq!(next_source_frame(&mut queue,&mut count),[0,0]);
+        assert_eq!(count,u64::MAX);
+    }
+
     #[test]
     fn output_limit_does_not_discard_future_packet_tail(){
         // A 20 ms packet overlaps a 10 ms output limit. Ingest the full
