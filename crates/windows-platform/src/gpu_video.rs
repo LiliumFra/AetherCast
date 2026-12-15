@@ -32,7 +32,7 @@ impl GpuCompositor{
         Ok(texture)
     }
     pub fn compose_bgra(&mut self,width:u32,height:u32,layers:&[GpuLayer<'_>])->Result<BgraTexture>{
-        Ok(BgraTexture{texture:blit(&self.graphics.device,&self.context,width,height,layers,DXGI_FORMAT_B8G8R8A8_UNORM)?})
+        Ok(BgraTexture{texture:blit(&self.graphics.device,&self.context,width,height,layers,BlitOutput { format: DXGI_FORMAT_B8G8R8A8_UNORM, rotation: None })?})
     }
     pub fn convert_nv12(&mut self,source:&BgraTexture)->Result<Nv12Surface>{
         convert(&self.graphics.device,&self.context,source)
@@ -40,8 +40,16 @@ impl GpuCompositor{
 }
 pub(crate) fn convert(device:&ID3D11Device,context:&ID3D11DeviceContext,source:&BgraTexture)->Result<Nv12Surface>{
     let (width,height)=source.dimensions();
-    let layers=[GpuLayer{texture:source,destination:(0,0,width as i32,height as i32),opacity:1.0}];
-    Ok(Nv12Surface{texture:blit(device,context,width,height,&layers,DXGI_FORMAT_NV12)?,width,height})
+    convert_rotated(device, context, source, width, height, None)
+}
+
+pub(crate) fn convert_rotated(
+    device: &ID3D11Device, context: &ID3D11DeviceContext, source: &BgraTexture,
+    width: u32, height: u32, rotation: Option<D3D11_VIDEO_PROCESSOR_ROTATION>,
+) -> Result<Nv12Surface> {
+    let layers = [GpuLayer { texture: source, destination: (0, 0, width as i32, height as i32), opacity: 1.0 }];
+    let output = BlitOutput { format: DXGI_FORMAT_NV12, rotation };
+    Ok(Nv12Surface { texture: blit(device, context, width, height, &layers, output)?, width, height })
 }
 struct Streams(Vec<D3D11_VIDEO_PROCESSOR_STREAM>);
 impl Drop for Streams{
@@ -52,8 +60,19 @@ impl Drop for Streams{
         }
     }
 }
-fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,layers:&[GpuLayer<'_>],format:DXGI_FORMAT)->Result<ID3D11Texture2D>{
-    if width==0||height==0||width>7680||height>4320||layers.is_empty()||layers.len()>32||
+struct BlitOutput {
+    format: DXGI_FORMAT,
+    rotation: Option<D3D11_VIDEO_PROCESSOR_ROTATION>,
+}
+
+fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,layers:&[GpuLayer<'_>],output:BlitOutput)->Result<ID3D11Texture2D>{
+    let BlitOutput { format, rotation } = output;
+    let valid_extent = if rotation.is_some() {
+        width.max(height) <= 7680 && width.min(height) <= 4320
+    } else {
+        width <= 7680 && height <= 4320
+    };
+    if width==0||height==0||!valid_extent||layers.is_empty()||layers.len()>32||
         (format==DXGI_FORMAT_NV12&&(width%2!=0||height%2!=0)){return Err(Error::from_hresult(E_INVALIDARG))}
     let (iw,ih)=layers[0].texture.dimensions();
     for layer in layers{
@@ -73,6 +92,9 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
         let en=vd.CreateVideoProcessorEnumerator(&desc)?;
         let mut caps=D3D11_VIDEO_PROCESSOR_CAPS::default();
         en.GetVideoProcessorCaps(&mut caps)?;
+        if rotation.is_some() && caps.FeatureCaps & D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ROTATION.0 as u32 == 0 {
+            return Err(Error::new(E_NOTIMPL, "The D3D11 video processor does not support desktop rotation"));
+        }
         if layers.len()>caps.MaxInputStreams as usize||layers.len()>caps.MaxStreamStates as usize||caps.RateConversionCapsCount==0||
             en.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32==0||
             en.CheckVideoProcessorFormat(format)? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32==0||
@@ -94,6 +116,12 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
             let mut input=None;vd.CreateVideoProcessorInputView(&layer.texture.texture,&en,&iv,Some(&mut input))?;
             let input=input.ok_or_else(||Error::from_hresult(E_POINTER))?;
             let (l,t,r,b)=layer.destination;let rect=RECT{left:l,top:t,right:r,bottom:b};
+            if let Some(rotation) = rotation {
+                // D3D11 expects source coordinates before rotation and destination coordinates after it.
+                let source_rect = RECT { left: 0, top: 0, right: iw as i32, bottom: ih as i32 };
+                vc.VideoProcessorSetStreamSourceRect(&processor, i as u32, true, Some(&source_rect));
+                vc.VideoProcessorSetStreamRotation(&processor, i as u32, true, rotation);
+            }
             vc.VideoProcessorSetStreamDestRect(&processor,i as u32,true,Some(&rect));
             vc.VideoProcessorSetStreamColorSpace1(&processor,i as u32,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             vc.VideoProcessorSetStreamAutoProcessingMode(&processor,i as u32,false);

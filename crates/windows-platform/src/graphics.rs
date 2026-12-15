@@ -247,9 +247,8 @@ pub struct DesktopFrame<'a> {
 
 impl DesktopCapture {
     /// Start capture only for an explicitly selected, still-present display.
-    /// This captures a monitor, not a window. The GPU texture retains the
-    /// native DXGI orientation; CPU readback corrects it before NV12 conversion.
-    /// Pointer shapes are not yet composited.
+    /// Native BGRA textures use DXGI orientation. The CPU and supported GPU
+    /// NV12 paths apply the output rotation; pointer shapes are not composited.
     pub fn open(selected: &DisplayInfo) -> Result<Self> {Self::open_inner(selected,false)}
 
     /// Explicit video-capable device for GPU conversion.
@@ -345,7 +344,22 @@ impl DesktopCapture {
     /// Call only after a successful capture. No raw mapped pointer escapes.
     pub fn latest_gpu_nv12(&mut self) -> Result<crate::gpu_video::Nv12Surface> {
         let source=self.cached.as_ref().ok_or_else(|| Error::from_hresult(E_POINTER))?;
-        crate::gpu_video::convert(&self.graphics.device,&self.context,source)
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            D3D11_VIDEO_PROCESSOR_ROTATION_270,
+        };
+        let (width, height) = source.dimensions();
+        let rotation = match self.readback_orientation {
+            Orientation::Upright => return crate::gpu_video::convert(&self.graphics.device, &self.context, source),
+            Orientation::Right => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            Orientation::Inverted => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            Orientation::Left => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+        };
+        let (out_w, out_h) = PackedRows::new(width as usize, height as usize, self.readback_orientation)
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?.dimensions();
+        crate::gpu_video::convert_rotated(
+            &self.graphics.device, &self.context, source, out_w as u32, out_h as u32, Some(rotation),
+        )
     }
 
     pub fn read_latest_nv12(&mut self, output: &mut Vec<u8>) -> Result<(u32,u32)> {
