@@ -24,11 +24,11 @@ impl GpuCompositor{
         Ok(Self{context,graphics,_thread:Default::default()})
     }
     pub fn upload_bgra(&mut self,width:u32,height:u32,data:&[u8])->Result<BgraTexture>{
-        let size=u64::from(width)*u64::from(height)*4;
-        if width==0||height==0||width>7680||height>4320||size!=data.len() as u64{return Err(Error::from_hresult(E_INVALIDARG))}
+        let row_pitch = packed_bgra_pitch(width, height, data.len())
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         let texture=self.graphics.create_bgra_texture(width,height)?;
         // SAFETY: validated packed input, matching resource, context exclusive.
-        unsafe{self.context.UpdateSubresource(&texture.texture,0,None,data.as_ptr().cast(),width*4,0);self.graphics.device.GetDeviceRemovedReason()?;}
+        unsafe{self.context.UpdateSubresource(&texture.texture,0,None,data.as_ptr().cast(),row_pitch,0);self.graphics.device.GetDeviceRemovedReason()?;}
         Ok(texture)
     }
     pub fn compose_bgra(&mut self,width:u32,height:u32,layers:&[GpuLayer<'_>])->Result<BgraTexture>{
@@ -105,5 +105,34 @@ fn blit(device:&ID3D11Device,context:&ID3D11DeviceContext,width:u32,height:u32,l
         vc.VideoProcessorBlt(&processor,&view,0,&streams.0)?;
         device.GetDeviceRemovedReason()?;
         Ok(output)
+    }
+}
+
+fn packed_bgra_pitch(width: u32, height: u32, byte_len: usize) -> Option<u32> {
+    if !(1..=7680).contains(&width) || !(1..=4320).contains(&height) {
+        return None;
+    }
+    let pitch = width * 4;
+    let bytes = u64::from(pitch) * u64::from(height);
+    (bytes == byte_len as u64).then_some(pitch)
+}
+
+#[cfg(test)]
+mod upload_layout_tests {
+    use super::packed_bgra_pitch;
+
+    #[test]
+    fn rejects_unbounded_dimensions_before_sizing() {
+        for (width, height) in [(u32::MAX, u32::MAX), (0, 1), (1, 0), (7681, 1), (1, 4321)] {
+            assert_eq!(packed_bgra_pitch(width, height, 0), None);
+        }
+    }
+
+    #[test]
+    fn requires_exact_packed_bytes_and_produces_row_pitch() {
+        assert_eq!(packed_bgra_pitch(7, 3, 84), Some(28));
+        assert_eq!(packed_bgra_pitch(7, 3, 83), None);
+        assert_eq!(packed_bgra_pitch(7, 3, 85), None);
+        assert_eq!(packed_bgra_pitch(7680, 4320, 132_710_400), Some(30_720));
     }
 }
