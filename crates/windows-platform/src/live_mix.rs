@@ -24,6 +24,25 @@ fn next_source_frame(queue: &mut VecDeque<QueuedFrame>, missing: &mut u64) -> [i
     })
 }
 
+// Endpoint count is bounded by open(); avoid allocating a Vec on every block.
+fn stack_tracks<'a>(
+    tracks: impl Iterator<Item = Track<'a>>,
+) -> Option<([Track<'a>; MAX_TRACKS], usize)> {
+    let mut slots = [const {
+        Track {
+            pcm: &[],
+            channels: 2,
+            gain_permille: 0,
+        }
+    }; MAX_TRACKS];
+    let mut count = 0;
+    for track in tracks {
+        *slots.get_mut(count)? = track;
+        count += 1;
+    }
+    Some((slots, count))
+}
+
 struct Source{
     capture:AudioCapture,converter:Pcm16Converter,channels:u16,gain:u16,
     // Aligned to Mixer::written. Gaps are explicitly zero-filled.
@@ -114,8 +133,14 @@ impl LiveMixer{
                 source.block.extend_from_slice(&frame);
             }
         }
-        let tracks:Vec<_>=self.sources.iter().map(|s|Track{pcm:&s.block,channels:2,gain_permille:s.gain}).collect();
-        mix_stereo(&tracks,count,&mut self.mixed).map_err(|_|Error::from_hresult(E_INVALIDARG))?;
+        let (tracks, track_count) = stack_tracks(self.sources.iter().map(|source| Track {
+            pcm: &source.block,
+            channels: 2,
+            gain_permille: source.gain,
+        }))
+        .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        mix_stereo(&tracks[..track_count], count, &mut self.mixed)
+            .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         out.reserve(count*4);
         for &sample in &self.mixed{out.extend_from_slice(&sample.to_le_bytes());}
         self.written+=count as u64;
@@ -126,6 +151,34 @@ impl LiveMixer{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn stack_descriptors_mix_identically_to_heap_descriptors() {
+        let samples = [[20_000, -20_000, 12_000, -3_000]; MAX_TRACKS];
+        for count in 0..=MAX_TRACKS {
+            let input = || {
+                samples[..count].iter().enumerate().map(|(i, pcm)| Track {
+                    pcm,
+                    channels: 2,
+                    gain_permille: (i as u16 + 1) * 500,
+                })
+            };
+            let (tracks, used) = stack_tracks(input()).unwrap();
+            assert_eq!(used, count);
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            mix_stereo(&tracks[..used], 2, &mut actual).unwrap();
+            mix_stereo(&input().collect::<Vec<_>>(), 2, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        let excess = (0..=MAX_TRACKS).map(|_| Track {
+            pcm: &[0, 0],
+            channels: 2,
+            gain_permille: 1000,
+        });
+        assert!(stack_tracks(excess).is_none());
+    }
+
     #[test]
     fn gap_and_device_silence_are_different() {
         let mut queue: VecDeque<QueuedFrame> = VecDeque::new();
