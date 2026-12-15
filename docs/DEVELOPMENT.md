@@ -136,3 +136,13 @@ Every visible string carries both languages next to the code that uses it: `tr("
 ## Third-party licenses
 
 [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md) lists the licenses of every Rust crate in the app, the Lucide icons (ISC) and the trademark notice for platform logos; `bundle.sh` copies it into the app. Regenerate it with `./scripts/licenses.sh` (needs `cargo install --locked cargo-about --features cli`). `vendor/gpui-pre` is a copy of GPUI (Apache-2.0) with the changes described in its `MIDULIVE.md`.
+
+## Checking native Linux build dependencies
+
+On the Linux integration branch, run `./scripts/check-linux-deps.sh`
+before `cargo check --locked`. The script reports the essential
+pkg-config libraries together instead of stopping at Cargo's first
+missing library. FFmpeg development libraries are reported separately:
+their absence disables the optional VA-API build path. Passing this
+check is not a compilation test and does not validate capture, encoding,
+or streaming.
