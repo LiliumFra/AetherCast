@@ -96,6 +96,26 @@ fn screen<'a>(conn: &'a RustConnection, screen_num: usize) -> Result<&'a xproto:
     conn.setup().roots.get(screen_num).ok_or_else(|| "X11 no devolvió la pantalla raíz".to_string())
 }
 
+// Several RandR outputs can mirror a single CRTC. Keep one capture target,
+// but preserve the server-designated primary connector regardless of order.
+fn retain_cloned_output(
+    displays: &mut [X11Display],
+    crtc: u32,
+    name: &str,
+    primary: bool,
+) -> bool {
+    let Some(display) = displays.iter_mut().find(|display| display.id == crtc) else {
+        return false;
+    };
+    if primary {
+        display.primary = true;
+        if !name.is_empty() {
+            display.name = name.to_string();
+        }
+    }
+    true
+}
+
 fn displays_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Display>, String> {
     let screen = screen(conn, screen_num)?;
     let fallback = || X11Display {
@@ -117,26 +137,29 @@ fn displays_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Displa
         .map_err(|e| format!("RandR no devolvió recursos ({e})"))?;
     let primary_output = conn.randr_get_output_primary(screen.root).ok().and_then(|cookie| cookie.reply().ok()).map(|reply| reply.output);
     let mut displays = Vec::new();
-    let mut seen_crtcs = Vec::new();
     for output in resources.outputs {
         let Some(info) = conn.randr_get_output_info(output, resources.timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
-        if info.crtc == 0 || seen_crtcs.contains(&info.crtc) {
+        if info.crtc == 0 {
+            continue;
+        }
+        let decoded = String::from_utf8_lossy(&info.name);
+        let name = decoded.trim();
+        let primary = primary_output == Some(output);
+        if retain_cloned_output(&mut displays, info.crtc, name, primary) {
             continue;
         }
         let Some(crtc) = conn.randr_get_crtc_info(info.crtc, resources.timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
         if crtc.width < 2 || crtc.height < 2 {
             continue;
         }
-        seen_crtcs.push(info.crtc);
-        let name = String::from_utf8_lossy(&info.name).trim().to_string();
         displays.push(X11Display {
             id: info.crtc,
-            name: if name.is_empty() { format!("Salida {}", info.crtc) } else { name },
+            name: if name.is_empty() { format!("Salida {}", info.crtc) } else { name.to_string() },
             x: i32::from(crtc.x),
             y: i32::from(crtc.y),
             width: u32::from(crtc.width),
             height: u32::from(crtc.height),
-            primary: primary_output == Some(output),
+            primary,
         });
     }
     if displays.is_empty() {
@@ -501,6 +524,22 @@ fn convert_zpixmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_primary_clone_keeps_the_crtc_id_regardless_of_output_order() {
+        let display = |name: &str, primary| X11Display {
+            id: 12, name: name.to_string(), x: 99, y: 8, width: 1920, height: 1080, primary,
+        };
+        let mut secondary_first = [display("DP-1", false)];
+        let mut primary_first = [display("HDMI-2", true)];
+        assert!(!retain_cloned_output(&mut secondary_first, 99, "another", true));
+        assert!(retain_cloned_output(&mut secondary_first, 12, "HDMI-2", true));
+        assert!(retain_cloned_output(&mut primary_first, 12, "DP-1", false));
+        assert_eq!(secondary_first, primary_first);
+        assert_eq!(secondary_first[0], display("HDMI-2", true));
+        assert!(retain_cloned_output(&mut primary_first, 12, "", true));
+        assert_eq!(primary_first[0].name, "HDMI-2");
+    }
 
     #[test]
     fn window_cursor_origin_requires_a_translation_on_the_same_screen() {
