@@ -223,26 +223,34 @@ fn run_capture(stop: Arc<AtomicBool>, target: X11Target, cursor: bool, fps: u32,
     Ok(())
 }
 
+fn window_cursor_origin(reply: Option<xproto::TranslateCoordinatesReply>) -> Option<(i32, i32)> {
+    let reply = reply.filter(|reply| reply.same_screen)?;
+    Some((i32::from(reply.dst_x), i32::from(reply.dst_y)))
+}
+
 fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, cursor: bool, pool: &mut Option<BufferPool>) -> Result<Option<PixelBuffer>, String> {
     let screen = screen(conn, screen_num)?;
-    let (drawable, x, y, width, height, root_x, root_y) = match target {
+    let (drawable, x, y, width, height, cursor_origin) = match target {
         X11Target::Display(id) => {
             let display = displays_on(conn, screen_num)?.into_iter().find(|display| display.id == id);
             let Some(display) = display else { return Err(format!("la salida X11 {id} ya no existe")); };
-            (screen.root, display.x, display.y, display.width, display.height, display.x, display.y)
+            (screen.root, display.x, display.y, display.width, display.height, cursor.then_some((display.x, display.y)))
         }
         X11Target::Window(window) => {
             let Some(geometry) = conn.get_geometry(window).ok().and_then(|cookie| cookie.reply().ok()) else {
                 return Err(format!("la ventana X11 {window} no existe"));
             };
-            let translated = conn
-                .translate_coordinates(window, screen.root, 0, 0)
-                .ok()
-                .and_then(|cookie| cookie.reply().ok());
-            let (root_x, root_y) = translated
-                .map(|reply| (i32::from(reply.dst_x), i32::from(reply.dst_y)))
-                .unwrap_or((0, 0));
-            (window, 0, 0, u32::from(geometry.width), u32::from(geometry.height), root_x, root_y)
+            // A failed or cross-screen translation cannot locate a cursor
+            // relative to this window. Keep the frame but omit the overlay.
+            let origin = if cursor {
+                window_cursor_origin(conn
+                    .translate_coordinates(window, screen.root, 0, 0)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok()))
+            } else {
+                None
+            };
+            (window, 0, 0, u32::from(geometry.width), u32::from(geometry.height), origin)
         }
     };
     if width < 2 || height < 2 {
@@ -281,7 +289,7 @@ fn grab_frame(conn: &RustConnection, screen_num: usize, target: X11Target, curso
         && visual.red_mask == 0xff0000
         && visual.green_mask == 0xff00
         && visual.blue_mask == 0xff;
-    if cursor && standard_bgr {
+    if standard_bgr && let Some((root_x, root_y)) = cursor_origin {
         let image_stride = pixels.len() / height as usize;
         overlay_cursor(conn, &mut pixels, width as usize, height as usize, image_stride, root_x, root_y);
     }
@@ -493,6 +501,17 @@ fn convert_zpixmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_cursor_origin_requires_a_translation_on_the_same_screen() {
+        let reply = |same_screen, dst_x, dst_y| xproto::TranslateCoordinatesReply {
+            same_screen, sequence: 0, length: 0, child: 0, dst_x, dst_y,
+        };
+        assert_eq!(window_cursor_origin(None), None);
+        assert_eq!(window_cursor_origin(Some(reply(false, 0, 0))), None);
+        assert_eq!(window_cursor_origin(Some(reply(true, 0, 0))), Some((0, 0)));
+        assert_eq!(window_cursor_origin(Some(reply(true, -24, 300))), Some((-24, 300)));
+    }
 
     #[test]
     fn channel_scaling_uses_the_visual_mask() {
