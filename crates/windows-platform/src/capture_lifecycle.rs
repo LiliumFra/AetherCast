@@ -19,9 +19,32 @@ pub(super) fn purge_if_empty_content<T>(width: i32, height: i32, cached: &mut Op
     }
 }
 
+// A normal empty poll retains the cached texture; a failed capture does not.
+pub(super) fn finish_poll<T, E>(result: Result<bool, E>, cached: &mut Option<T>) -> Result<bool, E> {
+    if result.is_err() {
+        *cached = None;
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_poll_revokes_only_its_cached_texture() {
+        let mut selected = Some(42);
+        let mut other = Some(84);
+        assert_eq!(finish_poll::<_, i32>(Ok(false), &mut selected), Ok(false));
+        assert_eq!(selected, Some(42));
+        assert_eq!(finish_poll::<_, i32>(Ok(true), &mut other), Ok(true));
+        assert_eq!(finish_poll(Err(-7), &mut selected), Err(-7));
+        assert_eq!(selected, None);
+        assert_eq!(other, Some(84));
+        selected = Some(48);
+        assert_eq!(finish_poll::<_, i32>(Ok(true), &mut selected), Ok(true));
+        assert_eq!(selected, Some(48));
+    }
 
     #[test]
     fn an_empty_content_frame_invalidates_the_previous_texture() {

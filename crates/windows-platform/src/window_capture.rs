@@ -92,7 +92,16 @@ impl WindowCapture{
     }
     /// Nonblocking poll. On resize, recreate the frame pool and discard the
     /// transition frame. No underlying frame-pool texture escapes its guard.
-    pub fn next_frame(&mut self)->Result<Option<&BgraTexture>>{
+    pub fn next_frame(&mut self) -> Result<Option<&BgraTexture>> {
+        let polled = self.poll_frame();
+        if capture_lifecycle::finish_poll(polled, &mut self.cached)? {
+            Ok(self.cached.as_ref())
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn poll_frame(&mut self) -> Result<bool> {
         self.discard_closed_frame()?;
         // Inspired by the pending-frame fix in jonathanmanchego/midulive
         // (windows-port). In our polling model, consume a bounded burst and
@@ -107,19 +116,19 @@ impl WindowCapture{
             }
         }
         self.discard_closed_frame()?;
-        let Some(frame)=latest else{return Ok(None)};
+        let Some(frame)=latest else{return Ok(false)};
         let size=frame.0.ContentSize()?;
         // An empty delivered frame differs from an empty poll: cannot reuse
         // pixels from the previous size until valid content returns.
         if capture_lifecycle::purge_if_empty_content(size.Width, size.Height, &mut self.cached) {
-            return Ok(None);
+            return Ok(false);
         }
         if (size.Width,size.Height)!=self.size{
             drop(frame);
             self.cached=None;
             self.pool.Recreate(&self.device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
             self.size=(size.Width,size.Height);
-            return Ok(None)
+            return Ok(false)
         }
         let access:IDirect3DDxgiInterfaceAccess=frame.0.Surface()?.cast()?;
         // SAFETY: surface is alive until FrameGuard closes it.
@@ -140,7 +149,7 @@ impl WindowCapture{
         unsafe{self.context.CopySubresourceRegion(&target.texture,0,0,0,0,&source,0,Some(&region));self.graphics.device.GetDeviceRemovedReason()?;}
         drop(frame);
         self.discard_closed_frame()?;
-        Ok(self.cached.as_ref())
+        Ok(true)
     }
 }
 impl Drop for WindowCapture{
