@@ -36,6 +36,10 @@ done
 mkdir -p "$dest/$target/release"
 cp "${PACKAGE_FIXTURE_ELF:-/bin/true}" "$dest/$target/release/midulive"
 WRAP
+cat > bin/dpkg-shlibdeps <<'WRAP'
+#!/bin/sh
+printf 'shlibs:Depends=libc6 (>= 2.34)\n'
+WRAP
 chmod +x scripts/check-linux-deps.sh bin/*
 PATH="$PWD/bin:$PATH" bash scripts/package-linux.sh
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -45,6 +49,18 @@ test -f "$deb"
 (cd dist; sha256sum -c "${deb##*/}.sha256")
 test "$(dpkg-deb -f "$deb" Package)" = aethercast
 test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
+deps=$(dpkg-deb -f "$deb" Depends)
+case "$deps" in
+    *'libc6 (>= 2.34)'*) ;;
+    *) echo 'No se conservó la versión detectada.' >&2; exit 1 ;;
+esac
+for runtime in libpipewire-0.3-0 libpulse0 libvulkan1 libwayland-client0 libx11-6 libxcb1 libxkbcommon-x11-0; do
+    printf '%s\n' "$deps" | grep -Eq "(^|, )${runtime}(,|$)" || {
+        echo "Se perdió dependencia del runtime: $runtime" >&2
+        exit 1
+    }
+done
+
 dpkg-deb -x "$deb" out
 test -x out/usr/bin/aethercast
 test ! -e out/usr/bin/midulive

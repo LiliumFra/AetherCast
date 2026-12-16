@@ -83,8 +83,10 @@ if command -v dpkg-shlibdeps >/dev/null 2>&1; then
 	mkdir -p "$SHLIB_ROOT/debian"
 	printf 'Source: %s\nPackage: %s\n' "$PKG" "$PKG" > "$SHLIB_ROOT/debian/control"
 	if SHLIBS=$(cd "$SHLIB_ROOT" && dpkg-shlibdeps -O "$BIN" 2>/dev/null); then
-		SHLIBS=${SHLIBS#shlibs:Depends=}
-		DEPENDS="$SHLIBS, libvulkan1, libwayland-client0, libx11-6, libpulse0"
+		# Retain the dynamic backend dependencies alongside detected versions.
+		case "$SHLIBS" in
+		    shlibs:Depends=?*) DEPENDS="${SHLIBS#shlibs:Depends=}, $DEPENDS" ;;
+		esac
 	fi
 	rm -rf "$SHLIB_ROOT"
 fi
