@@ -21,15 +21,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut capture = DesktopCapture::open(output)?;
     let start = std::time::Instant::now();
     let mut count = 0u64;
+    let mut masked = 0u64;
     while start.elapsed() < std::time::Duration::from_secs(10) {
         if let Some(frame) = capture.next_frame(100)? {
             count += 1;
+            masked += u64::from(frame.protected_content_masked);
             if count == 1 {
                 println!("First frame: {:?}, QPC: {}", frame.texture.dimensions(), frame.present_qpc);
             }
         }
     }
     println!("Captured {count} desktop updates; no image data saved or transmitted.");
+    if masked != 0 {
+        println!("DXGI masked protected content in {masked} of these updates.");
+    }
     if count == 0 {
         return Err("no desktop updates received".into());
     }

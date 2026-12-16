@@ -245,6 +245,8 @@ pub struct DesktopFrame<'a> {
     pub accumulated_frames: u32,
     /// Native QPC ticks; not a nanosecond timestamp.
     pub present_qpc: i64,
+    /// DXGI has already blacked out protected pixels in this image.
+    pub protected_content_masked: bool,
 }
 
 impl DesktopCapture {
@@ -331,7 +333,12 @@ impl DesktopCapture {
         // SAFETY: a live device reports its removal status.
         unsafe { self.graphics.device.GetDeviceRemovedReason()? };
         acquired.release()?;
-        Ok(Some(DesktopFrame { texture: target, accumulated_frames: info.AccumulatedFrames, present_qpc: info.LastPresentTime }))
+        Ok(Some(DesktopFrame {
+            texture: target,
+            accumulated_frames: info.AccumulatedFrames,
+            present_qpc: info.LastPresentTime,
+            protected_content_masked: info.ProtectedContentMaskedOut.as_bool(),
+        }))
     }
 }
 
