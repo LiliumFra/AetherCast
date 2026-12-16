@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// WGC and the BGRA consumer share the same allocation ceiling.
+pub(super) fn bounded_capture_extent(width: i32, height: i32, max_dimension: u32) -> bool {
+    [width, height]
+        .into_iter()
+        .all(|side| u32::try_from(side).is_ok_and(|side| (1..=max_dimension).contains(&side)))
+}
+
 pub(super) fn purge_if_closed<T>(closed: &AtomicBool, cached: &mut Option<T>) -> bool {
     if closed.load(Ordering::Acquire) {
         *cached = None;
@@ -74,5 +81,25 @@ mod tests {
         assert!(purge_if_closed(&a_closed, &mut a));
         assert!(!purge_if_closed(&b_closed, &mut b));
         assert_eq!(b, Some(23));
+    }
+}
+
+#[cfg(test)]
+mod pool_extent_tests {
+    use super::bounded_capture_extent;
+
+    #[test]
+    fn accepts_supported_dimensions_and_rejects_oversized_resizes() {
+        for (w, h, limit, ok) in [
+            (1920, 1080, 16_384, true),
+            (16_384, 16_384, 16_384, true),
+            (16_385, 1080, 16_384, false),
+            (1080, 16_385, 16_384, false),
+            (1920, 0, 16_384, false),
+            (-1, 1080, 16_384, false),
+            (i32::MAX, i32::MAX, 16_384, false),
+        ] {
+            assert_eq!(bounded_capture_extent(w, h, limit), ok);
+        }
     }
 }

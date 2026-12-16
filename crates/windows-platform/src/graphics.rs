@@ -26,6 +26,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 
+pub(crate) const MAX_BGRA_DIMENSION: u32 = 16_384;
+
 /// A real Direct3D device. WARP is selected explicitly and never described as
 /// hardware acceleration. COM references release resources automatically.
 pub struct GraphicsDevice {
@@ -100,8 +102,7 @@ impl GraphicsDevice {
     /// Zero and out-of-range dimensions are rejected before calling the driver.
     /// No CPU mapping or inter-device sharing is requested.
     pub fn create_bgra_texture(&self, width: u32, height: u32) -> Result<BgraTexture> {
-        const MAX_DIMENSION: u32 = 16_384;
-        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        if width == 0 || height == 0 || width > MAX_BGRA_DIMENSION || height > MAX_BGRA_DIMENSION {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
         let desc = D3D11_TEXTURE2D_DESC {

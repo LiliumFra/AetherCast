@@ -8,7 +8,7 @@ use windows::Graphics::Capture::{Direct3D11CaptureFrame,Direct3D11CaptureFramePo
 use windows::Graphics::DirectX::{DirectXPixelFormat,Direct3D11::IDirect3DDevice};
 use windows::Win32::Graphics::{Direct3D11::{ID3D11DeviceContext,ID3D11Texture2D,D3D11_TEXTURE2D_DESC,D3D11_BOX},Dxgi::{IDXGIDevice,Common::DXGI_FORMAT_B8G8R8A8_UNORM}};
 use windows::Win32::System::WinRT::{Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice,IDirect3DDxgiInterfaceAccess},Graphics::Capture::IGraphicsCaptureItemInterop};
-use crate::{audio::Apartment,graphics::{GraphicsDevice,BgraTexture},windows_list::{WindowInfo,windows}};
+use crate::{audio::Apartment,graphics::{GraphicsDevice,BgraTexture,MAX_BGRA_DIMENSION},windows_list::{WindowInfo,windows}};
 
 struct FrameGuard(Direct3D11CaptureFrame);
 impl Drop for FrameGuard{
@@ -44,7 +44,9 @@ impl WindowCapture{
         // SAFETY: HWND was just revalidated; Windows returns an owned item.
         let item:GraphicsCaptureItem=unsafe{interop.CreateForWindow(HWND(selected.handle as *mut _))?};
         let size=item.Size()?;
-        if size.Width<=0||size.Height<=0{return Err(Error::from_hresult(E_INVALIDARG))}
+        if !capture_lifecycle::bounded_capture_extent(size.Width, size.Height, MAX_BGRA_DIMENSION) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
         // SAFETY: live device returns its owned immediate context.
         let context=unsafe{graphics.device.GetImmediateContext()?};
         let multithread:windows::Win32::Graphics::Direct3D11::ID3D11Multithread=context.cast()?;
@@ -111,6 +113,11 @@ impl WindowCapture{
         // pixels from the previous size until valid content returns.
         if capture_lifecycle::purge_if_empty_content(size.Width, size.Height, &mut self.cached) {
             return Ok(false);
+        }
+        // Reject an unsupported positive resize before WGC reallocates.
+        // finish_poll will clear the previously cached window on this error.
+        if !capture_lifecycle::bounded_capture_extent(size.Width, size.Height, MAX_BGRA_DIMENSION) {
+            return Err(Error::from_hresult(E_INVALIDARG));
         }
         if (size.Width,size.Height)!=self.size{
             drop(frame);
