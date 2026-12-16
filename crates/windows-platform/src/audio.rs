@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Thread-confined WASAPI shared-mode capture, with explicit endpoint selection.
+#[path = "wave_layout.rs"]
+mod wave_layout;
 use std::{ffi::c_void, marker::PhantomData, rc::Rc};
 use windows::core::{Error, Result, PCWSTR};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
@@ -267,15 +269,9 @@ pub struct Pcm16Converter {
 impl Pcm16Converter {
     pub fn new(format: &AudioFormat) -> Result<Self> {
         let tag = if format.format_tag == 0xfffe {
-            let extension = format.wave_format.get(18..40).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
-            let valid = u16::from_le_bytes([extension[0],extension[1]]);
-            if valid == 0 || valid > format.bits_per_sample { return Err(Error::from_hresult(E_INVALIDARG)); }
-            // KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT share the standard GUID tail.
-            let guid = &extension[6..22];
-            if guid[4..] != [0,0,16,0,128,0,0,170,0,56,155,113] || guid[1..4] != [0,0,0] {
-                return Err(Error::from_hresult(E_INVALIDARG));
-            }
-            u16::from(guid[0])
+            wave_layout::extensible_subtype(
+                &format.wave_format, format.channels, format.bits_per_sample,
+            ).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?
         } else { format.format_tag };
         let float = tag == 3 && format.bits_per_sample == 32;
         if !float && !(tag == 1 && [8,16,24,32].contains(&format.bits_per_sample)) {
