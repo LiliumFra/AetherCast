@@ -6,6 +6,9 @@ use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use crate::recording::{MediaRuntime,BufferLock};
+#[path = "source_reader_state.rs"]
+mod source_reader_state;
+use source_reader_state::ReaderState;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct CameraInfo{pub name:String,pub symbolic_link:String}
@@ -88,7 +91,7 @@ pub struct VideoSource{
     // Device source shutdown follows reader release.
     _source:Option<Source>,
     format:VideoFormat,
-    ended:bool,
+    state:ReaderState,
     _runtime:MediaRuntime,
 }
 const VIDEO:u32=MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -126,7 +129,7 @@ impl VideoSource{
     }
     fn configure(reader:IMFSourceReader,source:Option<Source>,runtime:MediaRuntime)->Result<Self>{
         // Put resources in final drop order before any fallible configuration.
-        let mut this=Self{reader,_source:source,format:VideoFormat{width:0,height:0,fps_numerator:0,fps_denominator:0,stride:0,yuv_matrix:None,nominal_range:None},ended:false,_runtime:runtime};
+        let mut this=Self{reader,_source:source,format:VideoFormat{width:0,height:0,fps_numerator:0,fps_denominator:0,stride:0,yuv_matrix:None,nominal_range:None},state:ReaderState::Ready,_runtime:runtime};
         // SAFETY: owned synchronous reader; explicitly disable all other tracks.
         unsafe{
             this.reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32,false)?;
@@ -158,14 +161,24 @@ impl VideoSource{
     /// Synchronous read may block on a camera driver. Run on a dedicated worker.
     /// The returned frame owns its bytes and original source timestamp.
     pub fn read(&mut self)->Result<ReadFrame>{
-        if self.ended{return Ok(ReadFrame::End)}
+        match self.state {
+            ReaderState::Failed => return Err(Error::from_hresult(E_FAIL)),
+            ReaderState::Ended => return Ok(ReadFrame::End),
+            ReaderState::Ready => {}
+        }
         let (mut flags,mut time,mut sample)=(0,0,None);
         // SAFETY: owned reader, writable outputs, no concurrent read.
-        unsafe{self.reader.ReadSample(VIDEO,0,None,Some(&mut flags),Some(&mut time),Some(&mut sample))?;}
-        if flags&MF_SOURCE_READERF_ERROR.0 as u32!=0{return Err(Error::from_hresult(E_FAIL))}
+        let result=unsafe{self.reader.ReadSample(VIDEO,0,None,Some(&mut flags),Some(&mut time),Some(&mut sample))};
+        // An error flag takes precedence over EOF or a media type change.
+        // Microsoft requires that this reader not be used again after it.
+        let usable=self.state.observe(
+            flags&MF_SOURCE_READERF_ERROR.0 as u32!=0,
+            flags&MF_SOURCE_READERF_ENDOFSTREAM.0 as u32!=0,
+        );
+        result?;
+        if !usable{return Err(Error::from_hresult(E_FAIL))}
         if flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32!=0{self.format=self.read_format()?;}
-        if flags&MF_SOURCE_READERF_ENDOFSTREAM.0 as u32!=0{self.ended=true;}
-        let Some(sample)=sample else{return Ok(if self.ended{ReadFrame::End}else{ReadFrame::Gap})};
+        let Some(sample)=sample else{return Ok(if self.state==ReaderState::Ended{ReadFrame::End}else{ReadFrame::Gap})};
         let mut nv12=vec![0;self.format.bytes()];
         // SAFETY: sample owns its media buffers. Only initialized contiguous
         // bytes are copied, and every successful Lock is balanced.
