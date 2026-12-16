@@ -77,13 +77,15 @@ cp /bin/true wrong-machine
 printf '\000\000' | dd of=wrong-machine bs=1 seek=18 conv=notrunc status=none
 cp /bin/true relocatable
 printf '\001\000' | dd of=relocatable bs=1 seek=16 conv=notrunc status=none
-for fixture in wrong-machine relocatable; do
+# Keep the ELF header and program header table but cut a loadable segment.
+head -c 8192 /bin/true > truncated
+for fixture in wrong-machine relocatable truncated; do
     if PATH="$PWD/bin:$PATH" PACKAGE_FIXTURE_ELF="$PWD/$fixture" \
        bash scripts/package-linux.sh >reject.log 2>&1; then
         printf 'Se aceptó un ELF inválido: %s\n' "$fixture" >&2
         exit 1
     fi
-    grep -Eq '^ELF de arquitectura inesperada:|^El archivo no es un ejecutable ELF nativo' reject.log
+    grep -Eq '^ELF de arquitectura inesperada:|^El archivo no es un ejecutable ELF nativo|^El archivo ELF no contiene segmentos cargables íntegros' reject.log
     test "$(sha256sum "$deb")" = "$old_sha"
     (cd dist; sha256sum -c "${deb##*/}.sha256")
 done

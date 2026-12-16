@@ -44,6 +44,15 @@ if ! printf '%s\n' "$HEADER" | grep -q 'Class:[[:space:]]*ELF64' ||
     exit 2
 fi
 
+# GNU readelf can report truncated segments on stderr while returning zero.
+# Require a readable program table and reject its structural diagnostics.
+if ! PROGRAM_HEADERS=$(LC_ALL=C readelf -W -l "$BIN" 2>&1) ||
+   printf '%s\n' "$PROGRAM_HEADERS" | grep -q '^readelf: Error:' ||
+   ! printf '%s\n' "$PROGRAM_HEADERS" | grep -Eq '^[[:space:]]*LOAD[[:space:]]'; then
+    printf '%s\n' 'El archivo ELF no contiene segmentos cargables íntegros.' >&2
+    exit 2
+fi
+
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # Cargo's inherited binary name is still midulive; do not distribute it
 # with upstream branding. This package is an AetherCast development preview.
