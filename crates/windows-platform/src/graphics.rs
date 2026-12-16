@@ -5,6 +5,8 @@
 mod desktop_rotation;
 use desktop_rotation::{Orientation, PackedRows};
 
+#[path = "dxgi_frame.rs"]
+mod dxgi_frame;
 use crate::{describe, enumerate};
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
@@ -288,8 +290,8 @@ impl DesktopCapture {
         Err(Error::from_hresult(DXGI_ERROR_NOT_FOUND))
     }
 
-    /// Wait for a desktop update, up to a bounded timeout. None means timeout,
-    /// not failure. Access-loss and other native errors propagate; the owner
+    /// Wait for a desktop update, up to a bounded timeout. None means timeout
+    /// or a pointer-only event after the first snapshot, not failure. Access-loss and other native errors propagate; the owner
     /// must re-enumerate and recreate the session after display changes.
     /// The full BGRA texture is copied on GPU; no CPU mapping occurs.
     pub fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<DesktopFrame<'_>>> {
@@ -303,6 +305,14 @@ impl DesktopCapture {
             Err(e) => return Err(e),
         }
         let acquired = Acquired { duplication: &self.duplication, active: true };
+        if !dxgi_frame::copy_desktop_image(
+            self.cached.is_some(), info.LastPresentTime, info.LastMouseUpdateTime,
+        ) {
+            // Pointer composition is not implemented here. Release the native
+            // frame without copying or presenting a duplicate desktop image.
+            acquired.release()?;
+            return Ok(None);
+        }
         let source: ID3D11Texture2D = resource.ok_or_else(|| Error::from_hresult(E_POINTER))?.cast()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: live acquired texture, valid descriptor output.
