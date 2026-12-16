@@ -116,6 +116,19 @@ fn retain_cloned_output(
     true
 }
 
+// RandR separates the last change timestamp from the configuration generation.
+fn randr_config_epoch(resources: &randr::GetScreenResourcesCurrentReply) -> u32 {
+    resources.config_timestamp
+}
+
+fn require_current_randr(status: randr::SetConfig) -> Result<(), String> {
+    if status == randr::SetConfig::SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("RandR no confirmó la configuración de pantallas ({status:?}); vuelve a seleccionarla"))
+    }
+}
+
 fn displays_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Display>, String> {
     let screen = screen(conn, screen_num)?;
     let fallback = || X11Display {
@@ -135,10 +148,12 @@ fn displays_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Displa
         .map_err(|e| format!("RandR no aceptó la consulta ({e})"))?
         .reply()
         .map_err(|e| format!("RandR no devolvió recursos ({e})"))?;
+    let config_epoch = randr_config_epoch(&resources);
     let primary_output = conn.randr_get_output_primary(screen.root).ok().and_then(|cookie| cookie.reply().ok()).map(|reply| reply.output);
     let mut displays = Vec::new();
     for output in resources.outputs {
-        let Some(info) = conn.randr_get_output_info(output, resources.timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+        let Some(info) = conn.randr_get_output_info(output, config_epoch).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+        require_current_randr(info.status)?;
         if info.crtc == 0 {
             continue;
         }
@@ -148,7 +163,8 @@ fn displays_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Displa
         if retain_cloned_output(&mut displays, info.crtc, name, primary) {
             continue;
         }
-        let Some(crtc) = conn.randr_get_crtc_info(info.crtc, resources.timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+        let Some(crtc) = conn.randr_get_crtc_info(info.crtc, config_epoch).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+        require_current_randr(crtc.status)?;
         if crtc.width < 2 || crtc.height < 2 {
             continue;
         }
@@ -554,6 +570,21 @@ fn convert_zpixmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn randr_lookup_uses_the_configuration_epoch_and_rejects_stale_replies() {
+        let resources = randr::GetScreenResourcesCurrentReply {
+            timestamp: 108,
+            config_timestamp: 45,
+            ..Default::default()
+        };
+        assert_eq!(randr_config_epoch(&resources), 45);
+        assert!(require_current_randr(randr::SetConfig::SUCCESS).is_ok());
+        assert!(require_current_randr(randr::SetConfig::INVALID_CONFIG_TIME).is_err());
+        assert!(require_current_randr(randr::SetConfig::INVALID_TIME).is_err());
+        assert!(require_current_randr(randr::SetConfig::FAILED).is_err());
+    }
+
     #[test]
     fn managed_window_ids_validate_the_property_without_capturing_frame_aliases() {
         let ids = [7u32, 4, 0, 7, 5];
