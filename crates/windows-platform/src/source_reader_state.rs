@@ -23,11 +23,40 @@ impl ReaderState {
         }
         true
     }
+
+    /// Once the negotiated type changes, a failed refresh leaves no valid
+    /// layout for later buffers. Keep the original error for this call.
+    pub(super) fn refresh_format<T, E>(&mut self, format: Result<T, E>) -> Result<T, E> {
+        if format.is_err() {
+            *self = Self::Failed;
+        }
+        format
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrecognized_changed_format_latches_failure_with_original_error() {
+        for eof in [false, true] {
+            let mut state = ReaderState::Ready;
+            assert!(state.observe(false, eof));
+            assert_eq!(state.refresh_format(Ok::<_, i32>(42)), Ok(42));
+            assert_eq!(
+                state,
+                if eof {
+                    ReaderState::Ended
+                } else {
+                    ReaderState::Ready
+                }
+            );
+            assert_eq!(state.refresh_format(Err::<i32, _>(-42)), Err(-42));
+            assert_eq!(state, ReaderState::Failed);
+            assert!(!state.observe(false, false));
+        }
+    }
 
     #[test]
     fn fatal_flag_blocks_following_polls_even_when_eof_was_reported_too() {

@@ -177,7 +177,10 @@ impl VideoSource{
         );
         result?;
         if !usable{return Err(Error::from_hresult(E_FAIL))}
-        if flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32!=0{self.format=self.read_format()?;}
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            let format = self.read_format();
+            self.format = self.state.refresh_format(format)?;
+        }
         let Some(sample)=sample else{return Ok(if self.state==ReaderState::Ended{ReadFrame::End}else{ReadFrame::Gap})};
         let mut nv12=vec![0;self.format.bytes()];
         // SAFETY: sample owns its media buffers. Only initialized contiguous
