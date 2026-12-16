@@ -197,13 +197,43 @@ fn wm_class(conn: &RustConnection, window: Window) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+fn managed_window_ids(reply: &xproto::GetPropertyReply, root: Window) -> Option<Vec<Window>> {
+    if reply.type_ != u32::from(AtomEnum::WINDOW) || reply.bytes_after != 0
+        || reply.value.len() != usize::try_from(reply.value_len).ok()?.checked_mul(4)?
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    Some(reply.value32()?.filter(|id| *id != 0 && *id != root && seen.insert(*id)).collect())
+}
+
+fn managed_windows(conn: &RustConnection, root: Window) -> Option<Vec<Window>> {
+    let atom = conn.intern_atom(true, b"_NET_CLIENT_LIST").ok()?.reply().ok()?.atom;
+    if atom == 0 {
+        return None;
+    }
+    let reply = conn.get_property(false, root, atom, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    managed_window_ids(&reply, root)
+}
+
+fn root_children(conn: &RustConnection, root: Window) -> Result<Vec<Window>, String> {
+    conn.query_tree(root)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.children)
+        .ok_or_else(|| "no se pudo enumerar ventanas X11".to_string())
+}
+
 fn windows_on(conn: &RustConnection, screen_num: usize) -> Result<Vec<X11Window>, String> {
     let screen = screen(conn, screen_num)?;
-    let tree = conn.query_tree(screen.root).ok().and_then(|cookie| cookie.reply().ok()).ok_or_else(|| "no se pudo enumerar ventanas X11".to_string())?;
+    let candidates = match managed_windows(conn, screen.root) {
+        Some(windows) => windows,
+        None => root_children(conn, screen.root)?,
+    };
     let net_wm_name = intern(conn, b"_NET_WM_NAME")?;
     let utf8 = intern(conn, b"UTF8_STRING")?;
     let mut windows = Vec::new();
-    for window in tree.children {
+    for window in candidates {
         let Some(attrs) = conn.get_window_attributes(window).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
         if attrs.map_state != MapState::VIEWABLE || attrs.override_redirect {
             continue;
@@ -524,6 +554,27 @@ fn convert_zpixmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_window_ids_validate_the_property_without_capturing_frame_aliases() {
+        let ids = [7u32, 4, 0, 7, 5];
+        let valid = xproto::GetPropertyReply {
+            format: 32, sequence: 0, length: 0, type_: AtomEnum::WINDOW.into(),
+            bytes_after: 0, value_len: ids.len() as u32,
+            value: ids.into_iter().flat_map(u32::to_ne_bytes).collect(),
+        };
+        assert_eq!(managed_window_ids(&valid, 4), Some(vec![7, 5]));
+        let empty = xproto::GetPropertyReply {value_len: 0, value: vec![], ..valid.clone()};
+        assert_eq!(managed_window_ids(&empty, 4), Some(vec![]));
+        for invalid in [
+            xproto::GetPropertyReply {type_: AtomEnum::CARDINAL.into(), ..valid.clone()},
+            xproto::GetPropertyReply {format: 16, ..valid.clone()},
+            xproto::GetPropertyReply {bytes_after: 4, ..valid.clone()},
+            xproto::GetPropertyReply {value_len: 4, ..valid.clone()},
+        ] {
+            assert_eq!(managed_window_ids(&invalid, 4), None);
+        }
+    }
+
 
     #[test]
     fn the_primary_clone_keeps_the_crtc_id_regardless_of_output_order() {
