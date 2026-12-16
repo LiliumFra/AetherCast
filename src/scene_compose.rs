@@ -21,6 +21,8 @@ pub fn compose(width:usize,height:usize,background:[u8;3],layers:&[Layer<'_>],ou
     out.resize(width*height*4,0);
     for p in out.chunks_exact_mut(4){p.copy_from_slice(&[background[0],background[1],background[2],255])}
     for l in layers{
+        // A hidden layer still passed the same layout validation above.
+        if l.opacity==0{continue}
         let x=i64::from(l.x);let y=i64::from(l.y);
         let x0=x.max(0).min(width as i64);let x1=(x+l.target_width as i64).max(0).min(width as i64);
         let y0=y.max(0).min(height as i64);let y1=(y+l.target_height as i64).max(0).min(height as i64);
@@ -41,6 +43,20 @@ pub fn compose(width:usize,height:usize,background:[u8;3],layers:&[Layer<'_>],ou
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn hidden_layer_leaves_canvas_unchanged_but_is_still_validated(){
+        let pixel=[71,32,93,255];
+        let hidden=Layer{bgra:&pixel,width:1,height:1,stride:4,x:0,y:0,
+            target_width:2,target_height:2,opacity:0};
+        let mut out=Vec::new();
+        compose(2,2,[1,2,3],std::slice::from_ref(&hidden),&mut out).unwrap();
+        assert_eq!(out,[1,2,3,255].repeat(4));
+        let before=out.clone();
+        let malformed=Layer{stride:0,..hidden};
+        assert_eq!(compose(2,2,[4,5,6],&[malformed],&mut out),Err(SceneError::Layout));
+        assert_eq!(out,before);
+    }
+
     #[test]
     fn clipped_scaled_layers_blend_in_order(){
         let red=[0,0,255,255];let blue=[255,0,0,128];
