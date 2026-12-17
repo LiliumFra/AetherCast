@@ -2,6 +2,8 @@
 //! Explicit single-window Windows Graphics Capture. No desktop fallback.
 #[path = "capture_lifecycle.rs"]
 mod capture_lifecycle;
+#[path = "capture_pacing.rs"]
+mod capture_pacing;
 use windows::core::{Error,Interface,Result,factory};
 use windows::Win32::Foundation::{E_FAIL,E_INVALIDARG,E_POINTER,HWND};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame,Direct3D11CaptureFramePool,GraphicsCaptureItem,GraphicsCaptureSession};
@@ -30,10 +32,15 @@ pub struct WindowCapture{
 impl WindowCapture{
     /// The selected window must still match its HWND and process. Windows
     /// enforces protected-content policy and the default capture indicator.
-    pub fn open(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,false)}
+    pub fn open(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,false,None)}
     /// Require a video-capable D3D11 device for native NV12 conversion.
-    pub fn open_video(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,true)}
-    fn open_inner(selected:&WindowInfo,adapter_luid:u64,video:bool)->Result<Self>{
+    pub fn open_video(selected:&WindowInfo,adapter_luid:u64)->Result<Self>{Self::open_inner(selected,adapter_luid,true,None)}
+    /// Requests best-effort pacing for this selected window before starting capture.
+    /// Unsupported Windows versions keep the default; this does not guarantee FPS.
+    pub fn open_video_with_fps_hint(selected: &WindowInfo, adapter_luid: u64, output_fps: u32) -> Result<Self> {
+        Self::open_inner(selected, adapter_luid, true, Some(output_fps))
+    }
+    fn open_inner(selected:&WindowInfo,adapter_luid:u64,video:bool,output_fps:Option<u32>)->Result<Self>{
         let apartment=Apartment::enter()?;
         if !GraphicsCaptureSession::IsSupported()? ||
             !windows()?.iter().any(|w|w.handle==selected.handle&&w.process_id==selected.process_id&&w.title==selected.title){
@@ -57,6 +64,10 @@ impl WindowCapture{
         let device:IDirect3DDevice=unsafe{CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?}.cast()?;
         let pool=Direct3D11CaptureFramePool::CreateFreeThreaded(&device,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size)?;
         let session=pool.CreateCaptureSession(&item)?;
+        if let Some(fps) = output_fps {
+            // WinRT can lack this optional property on older Windows builds.
+            let _ = capture_pacing::apply(&session, fps);
+        }
         let closed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag=closed.clone();
         let close_token=item.Closed(&windows::Foundation::TypedEventHandler::<GraphicsCaptureItem,windows::core::IInspectable>::new(move|_,_|{
