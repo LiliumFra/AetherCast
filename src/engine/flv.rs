@@ -175,8 +175,13 @@ fn amf_decode(data: &mut &[u8], depth: u32) -> Option<Amf> {
         }
         0x0A => {
             let count = u32::from_be_bytes(take(data, 4)?.try_into().ok()?) as usize;
+            // Reject the entire value on overflow; truncating here leaves
+            // unread array elements to be parsed as top-level AMF values.
+            if count > 4096 {
+                return None;
+            }
             let mut items = Vec::new();
-            for _ in 0..count.min(4096) {
+            for _ in 0..count {
                 items.push(amf_decode(data, depth + 1)?);
             }
             Amf::StrictArray(items)
@@ -428,6 +433,26 @@ mod tests {
             v.encode(&mut bytes);
         }
         assert_eq!(amf_decode_all(&bytes), values);
+    }
+
+    #[test]
+    fn amf_strict_array_requires_the_full_declared_count() {
+        let mut max = vec![0x0a, 0, 0, 0x10, 0];
+        max.extend(std::iter::repeat_n(0x05, 4096));
+        Amf::str("next").encode(&mut max);
+        assert_eq!(amf_decode_all(&max), vec![Amf::StrictArray(vec![Amf::Null; 4096]), Amf::str("next")]);
+
+        // A capped array is invalid as a whole; its unused elements cannot
+        // become new top-level command values.
+        let mut oversized = Vec::new();
+        Amf::str("prefix").encode(&mut oversized);
+        oversized.extend([0x0a, 0, 0, 0x10, 1]);
+        oversized.extend(std::iter::repeat_n(0x05, 4097));
+        Amf::str("onStatus").encode(&mut oversized);
+        assert_eq!(amf_decode_all(&oversized), vec![Amf::str("prefix")]);
+
+        let truncated = [0x0a, 0, 0, 0, 2, 0x05];
+        assert!(amf_decode_all(&truncated).is_empty());
     }
 
     #[test]
